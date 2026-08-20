@@ -249,10 +249,17 @@ fn handle_event(
                 }))
             } else {
                 let point = event.location();
-                Some(CaptureEvent::CursorAt {
+                let at = CaptureEvent::CursorAt {
                     x: point.x as i32 - state.origin.0,
                     y: point.y as i32 - state.origin.1,
-                })
+                };
+                let _ = state.sender.send(at);
+                // Hardware deltas stay valid at the screen edge on macOS, so they are
+                // the signal that the user is pushing past the bezel.
+                (dx != 0 || dy != 0).then_some(CaptureEvent::Input(InputEvent::MouseMove {
+                    dx,
+                    dy,
+                }))
             }
         }
 

@@ -14,6 +14,12 @@ use std::collections::{HashMap, HashSet};
 /// single fast flick that overshoots by a few pixels does not trigger a switch.
 pub const DEFAULT_EDGE_RESISTANCE: i32 = 24;
 
+/// Along-edge motion, in pixels per event, that counts as sliding rather than pushing.
+///
+/// A real mouse pushing into a bezel still jitters by one or two pixels on the other
+/// axis. More than this in a single event is the user tracking towards a corner button.
+const ALONG_SLIDE: i32 = 8;
+
 /// What the caller must do as a result of feeding input to the engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transition {
@@ -162,6 +168,23 @@ impl SwitchEngine {
         }
     }
 
+    /// True when the local cursor is sitting on a screen border.
+    ///
+    /// Used by the server to decide whether a hardware delta (from Raw Input) should
+    /// count as a push past that border. Interior deltas are ignored so they cannot
+    /// desynchronise the tracked position from the real cursor.
+    pub fn against_local_edge(&self) -> bool {
+        if self.is_remote() {
+            return false;
+        }
+        edge_at(
+            &self.geometry_of(&self.local),
+            self.cursor.0,
+            self.cursor.1,
+        )
+        .is_some()
+    }
+
     /// Feeds an absolute local cursor position and reports whether to hand over.
     ///
     /// This is the local-screen counterpart of [`Self::on_pointer_delta`], and it exists
@@ -169,27 +192,19 @@ impl SwitchEngine {
     ///
     /// While a remote screen is active the pointer is pinned, so the hook reports genuine
     /// hardware deltas. While the *local* screen is active the pointer is free, and the
-    /// OS clamps its reported position at the screen border - so once the cursor reaches
-    /// an edge, continued physical movement produces no change in coordinates at all. A
-    /// delta-based test can never see that push.
+    /// OS clamps its reported position at the screen border. A real mouse almost never
+    /// repeats the exact same `(x, y)` though: pushing right still jitters up and down
+    /// by a pixel or two. Treating any change as "not a push" made crossing impossible.
     ///
-    /// What it can see is that the OS keeps delivering motion events whose coordinates do
-    /// not change. A motion event that does not move the cursor, while the cursor sits on
-    /// an edge, means the user is pushing past that edge. Sliding *along* the edge does
-    /// change the coordinates, so aiming for a corner button never accumulates pressure.
+    /// Sliding *along* the edge by more than [`ALONG_SLIDE`] pixels in one event is
+    /// still ignored, so aiming for a corner button does not hand the pointer over.
     pub fn on_local_cursor(&mut self, x: i32, y: i32) -> Transition {
         if self.is_remote() {
             return Transition::Stay { at: self.cursor };
         }
 
-        let stalled = (x, y) == self.cursor;
+        let prev = self.cursor;
         self.cursor = (x, y);
-
-        if !stalled {
-            // The pointer actually moved, so it is not being held against an edge.
-            self.reset_edge_pressure();
-            return Transition::Stay { at: self.cursor };
-        }
 
         if self.locked {
             return Transition::Stay { at: self.cursor };
@@ -197,14 +212,30 @@ impl SwitchEngine {
 
         let geom = self.geometry_of(&self.local);
         let Some(edge) = edge_at(&geom, x, y) else {
-            // Stalled somewhere in the middle of the screen; nothing to do.
+            self.reset_edge_pressure();
             return Transition::Stay { at: self.cursor };
         };
 
+        let along = match edge {
+            Edge::Left | Edge::Right => (y - prev.1).abs(),
+            Edge::Top | Edge::Bottom => (x - prev.0).abs(),
+        };
+        if along > ALONG_SLIDE {
+            self.pressing = Some(edge);
+            self.overshoot = 0;
+            return Transition::Stay { at: self.cursor };
+        }
+
+        // First contact with this edge: start the press but do not count the arrival
+        // itself, so merely touching a border control does not cross.
         if self.pressing != Some(edge) {
             self.pressing = Some(edge);
             self.overshoot = 0;
+            if edge_at(&geom, prev.0, prev.1) != Some(edge) {
+                return Transition::Stay { at: self.cursor };
+            }
         }
+
         self.overshoot += self.stall_step();
 
         if self.overshoot < self.resistance {
@@ -579,6 +610,27 @@ mod tests {
     }
 
     #[test]
+    fn a_perpendicular_push_with_axis_jitter_still_crosses() {
+        let mut e = two_screen_engine();
+        e.sync_cursor(1919, 500);
+
+        // Real mice almost never repeat the same pixel. Pushing right still wanders
+        // up and down by a pixel or two; that must not reset the pressure counter.
+        let mut crossed = false;
+        for i in 0..12 {
+            let y = 500 + (i % 3) - 1; // 499, 500, 501, ...
+            if matches!(e.on_local_cursor(1919, y), Transition::Switch { .. }) {
+                crossed = true;
+                break;
+            }
+        }
+        assert!(
+            crossed,
+            "a push into the edge must cross even when the other axis jitters"
+        );
+    }
+
+    #[test]
     fn merely_touching_the_edge_does_not_cross() {
         let mut e = two_screen_engine();
         e.sync_cursor(1000, 500);
@@ -596,9 +648,10 @@ mod tests {
         let mut e = two_screen_engine();
         e.sync_cursor(1919, 200);
 
-        // Tracking down the right edge towards a corner button: the coordinates keep
-        // changing, so this must never be mistaken for pushing outwards.
-        for y in 200..400 {
+        // Tracking down the right edge towards a corner button: large along-edge
+        // steps, as a real swipe to the close button produces. One-pixel steps would
+        // be indistinguishable from the jitter of a perpendicular push.
+        for y in (200..400).step_by(16) {
             e.on_local_cursor(1919, y);
         }
         assert!(

@@ -229,15 +229,29 @@ fn handle_capture(
             tracing::warn!("input hook was reinstalled after the OS removed it");
         }
         CaptureEvent::Input(InputEvent::MouseMove { dx, dy }) => {
-            apply_transition(
-                engine.on_pointer_delta(dx, dy),
-                engine,
-                clients,
-                capture,
-                injector,
-                local,
-                Some(InputEvent::MouseMove { dx, dy }),
-            )?;
+            if engine.is_remote() {
+                apply_transition(
+                    engine.on_pointer_delta(dx, dy),
+                    engine,
+                    clients,
+                    capture,
+                    injector,
+                    local,
+                    Some(InputEvent::MouseMove { dx, dy }),
+                )?;
+            } else if engine.against_local_edge() {
+                // Hardware deltas while the OS-clamped cursor sits on a border: this is
+                // the actual "keep pushing" signal, which absolute positions alone miss.
+                apply_transition(
+                    engine.on_pointer_delta(dx, dy),
+                    engine,
+                    clients,
+                    capture,
+                    injector,
+                    local,
+                    None,
+                )?;
+            }
         }
         CaptureEvent::Input(other) => {
             if engine.is_remote() {
@@ -297,7 +311,7 @@ fn apply_transition(
                         y: entry.1,
                         mods: skm_core::keycode::Modifiers::empty(),
                     });
-                    tracing::debug!(screen = %to, "pointer moved to a remote screen");
+                    tracing::info!(screen = %to, x = entry.0, y = entry.1, "pointer moved to a remote screen");
                 } else {
                     tracing::error!(screen = %to, "handed over to an unknown client");
                     capture.set_intercepting(false)?;

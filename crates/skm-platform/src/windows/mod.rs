@@ -38,6 +38,7 @@ pub fn ensure_dpi_awareness() {
 
 /// Bounding box of the whole virtual desktop, spanning every attached monitor.
 pub fn screen_geometry() -> Result<ScreenGeometry> {
+    ensure_dpi_awareness();
     // SAFETY: GetSystemMetrics takes a documented index and returns 0 on failure.
     let (w, h) = unsafe {
         (

@@ -31,15 +31,22 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT,
+    RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CAPITAL, VK_NUMLOCK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, PostThreadMessageW, SetCursorPos,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT,
-    LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    PostThreadMessageW, RegisterClassExW, SetCursorPos, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED,
+    LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
 };
 
 /// State the hook callbacks need.
@@ -56,8 +63,6 @@ struct HookContext {
     /// Top-left of the virtual desktop; subtracted so the switch engine always
     /// sees 0-based coordinates.
     origin: (i32, i32),
-    /// Last observed pointer position, used to derive deltas when passing through.
-    last_pos: (i32, i32),
     mods: Modifiers,
 }
 
@@ -67,7 +72,7 @@ thread_local! {
 
 pub struct WindowsCapture {
     intercepting: Arc<AtomicBool>,
-    /// Drop the first motion event after capture starts: it is measured from the
+    /// Drop the first motion event after intercept starts: it is measured from the
     /// edge the pointer just left, not from the park point, and would otherwise
     /// fling the remote cursor.
     skip_next_move: Arc<AtomicBool>,
@@ -159,11 +164,13 @@ impl InputCapture for WindowsCapture {
         }
         if intercept {
             self.skip_next_move.store(true, Ordering::Release);
-            // Park immediately so the next hardware packet is measured from the
-            // centre rather than from the edge the pointer just crossed.
-            // SAFETY: coordinates sit inside the virtual desktop.
-            unsafe {
-                let _ = SetCursorPos(self.centre.0, self.centre.1);
+            // Only park when the hook is live; unit tests construct a capture without
+            // installing hooks and must not yank the real cursor.
+            if self.thread.is_some() {
+                // SAFETY: coordinates sit inside the virtual desktop.
+                unsafe {
+                    let _ = SetCursorPos(self.centre.0, self.centre.1);
+                }
             }
         } else {
             self.skip_next_move.store(false, Ordering::Release);
@@ -196,7 +203,6 @@ fn hook_thread(
     let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
     thread_id.store(tid, Ordering::Release);
 
-    let start_pos = current_cursor_pos().unwrap_or(centre);
     HOOK_CTX.with(|ctx| {
         *ctx.borrow_mut() = Some(HookContext {
             sender,
@@ -204,7 +210,6 @@ fn hook_thread(
             skip_next_move,
             centre,
             origin,
-            last_pos: start_pos,
             mods: current_lock_modifiers(),
         });
     });
@@ -227,27 +232,160 @@ fn hook_thread(
         }
     };
 
+    // Raw Input reports hardware deltas even while the OS clamps the cursor at a
+    // screen edge, which is what lets a push past the bezel be distinguished from
+    // a cursor that has simply stopped.
+    let raw_hwnd = unsafe { install_raw_mouse() };
+    if let Err(ref e) = raw_hwnd {
+        tracing::warn!(
+            error = %e,
+            "Raw Input unavailable; edge crossing will rely on cursor position only"
+        );
+    }
+
     let _ = ready.send(Ok(()));
 
     // SAFETY: standard message pump; MSG is fully initialised by GetMessageW.
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, Some(HWND(std::ptr::null_mut())), 0, 0).as_bool() {
+            if msg.message == WM_INPUT {
+                dispatch_raw_mouse(msg.lParam);
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
         let _ = UnhookWindowsHookEx(mouse_hook);
         let _ = UnhookWindowsHookEx(keyboard_hook);
+        if let Ok(hwnd) = raw_hwnd {
+            let _ = DestroyWindow(hwnd);
+        }
     }
 
     HOOK_CTX.with(|ctx| *ctx.borrow_mut() = None);
 }
 
-fn current_cursor_pos() -> Option<(i32, i32)> {
-    let mut p = POINT::default();
-    // SAFETY: writing into a stack POINT we own.
-    unsafe { GetCursorPos(&mut p).ok().map(|_| (p.x, p.y)) }
+/// Message-only window + Raw Input registration, so hardware mouse deltas arrive as
+/// `WM_INPUT` even when the cursor is clamped against a screen edge.
+unsafe fn install_raw_mouse() -> Result<HWND> {
+    let class = w!("skm-raw-input");
+    let instance = unsafe { GetModuleHandleW(None) }
+        .map_err(|e| Error::Api(format!("GetModuleHandleW failed: {e}")))?;
+
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(raw_wnd_proc),
+        hInstance: instance.into(),
+        lpszClassName: class,
+        ..Default::default()
+    };
+    // SAFETY: `wc` is fully initialised; a duplicate class name simply returns the
+    // existing atom, which is fine on restart of the hook thread.
+    let atom = unsafe { RegisterClassExW(&wc) };
+    if atom == 0 {
+        // Already registered from a previous hook-thread start, or a genuine
+        // failure. CreateWindowExW below will tell us which.
+        tracing::debug!("RegisterClassExW returned 0 for the Raw Input class");
+    }
+
+    // SAFETY: HWND_MESSAGE creates a message-only window that never appears on screen.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            class,
+            w!(""),
+            WINDOW_STYLE::default(),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(instance.into()),
+            None,
+        )
+    }
+    .map_err(|e| Error::Api(format!("CreateWindowExW failed: {e}")))?;
+
+    let devices = [RAWINPUTDEVICE {
+        usUsagePage: 0x01, // HID Generic Desktop
+        usUsage: 0x02,     // Mouse
+        dwFlags: RIDEV_INPUTSINK,
+        hwndTarget: hwnd,
+    }];
+    unsafe {
+        RegisterRawInputDevices(&devices, std::mem::size_of::<RAWINPUTDEVICE>() as u32)
+    }
+    .map_err(|e| Error::Api(format!("RegisterRawInputDevices failed: {e}")))?;
+
+    Ok(hwnd)
+}
+
+unsafe extern "system" fn raw_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: forwarding to the system default; this window never paints.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn dispatch_raw_mouse(lparam: LPARAM) {
+    HOOK_CTX.with(|cell| {
+        let Ok(borrow) = cell.try_borrow() else {
+            return;
+        };
+        let Some(ctx) = borrow.as_ref() else {
+            return;
+        };
+        if ctx.intercepting.load(Ordering::Acquire) {
+            // The low-level hook already reports deltas from the park point.
+            return;
+        }
+
+        let hraw = HRAWINPUT(lparam.0 as *mut core::ffi::c_void);
+        let header_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+        let mut size = 0u32;
+        // SAFETY: first call with a null buffer asks for the required size.
+        unsafe {
+            GetRawInputData(hraw, RID_INPUT, None, &mut size, header_size);
+        }
+        if size == 0 {
+            return;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let written = unsafe {
+            GetRawInputData(
+                hraw,
+                RID_INPUT,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                &mut size,
+                header_size,
+            )
+        };
+        if written == 0 || written as usize > buf.len() {
+            return;
+        }
+        // SAFETY: GetRawInputData filled a RAWINPUT of `written` bytes.
+        let raw = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
+        if raw.header.dwType != RIM_TYPEMOUSE.0 {
+            return;
+        }
+        let mouse = unsafe { raw.data.mouse };
+        if mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 != 0 {
+            return;
+        }
+        let (dx, dy) = (mouse.lLastX, mouse.lLastY);
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let _ = ctx
+            .sender
+            .send(CaptureEvent::Input(InputEvent::MouseMove { dx, dy }));
+    });
 }
 
 /// Reads Caps Lock and Num Lock, which are toggles rather than held keys and so cannot
@@ -306,7 +444,6 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                         return true;
                     }
                     let (dx, dy) = (pos.0 - ctx.centre.0, pos.1 - ctx.centre.1);
-                    ctx.last_pos = pos;
                     if dx == 0 && dy == 0 {
                         return true;
                     }
@@ -318,7 +455,6 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     }
                     Some(CaptureEvent::Input(InputEvent::MouseMove { dx, dy }))
                 } else {
-                    ctx.last_pos = pos;
                     // Switch engine geometry is 0-based; hook positions are not, whenever
                     // a monitor sits left of or above the primary display.
                     Some(CaptureEvent::CursorAt {
