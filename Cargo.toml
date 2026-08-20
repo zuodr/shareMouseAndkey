@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/skm-core",
+    "crates/skm-net",
+    "crates/skm-platform",
+    "crates/skm-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "Proprietary"
+publish = false
+
+[workspace.dependencies]
+skm-core = { path = "crates/skm-core" }
+skm-net = { path = "crates/skm-net" }
+skm-platform = { path = "crates/skm-platform" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,221 @@
+//! Platform abstraction over input capture, input injection, and the clipboard.
+//!
+//! Every OS-specific call in the product lives behind one of the traits here, so the
+//! server and client logic in `skm-app` compiles unchanged on Windows and macOS.
+
+use skm_core::clipboard::{ClipboardFormat, ClipboardOffer, ClipboardPayload};
+use skm_core::event::InputEvent;
+use skm_core::screen::ScreenGeometry;
+use std::path::PathBuf;
+use tokio::sync::mpsc;
+
+#[cfg(target_os = "windows")]
+pub mod windows;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
+
+/// The macOS key table is pure data with no platform calls, so it is compiled into test
+/// builds everywhere. A transcription error in it would mistype every keystroke, and
+/// catching that should not require access to a Mac.
+#[cfg(all(not(target_os = "macos"), test))]
+#[path = "macos/keymap.rs"]
+mod macos_keymap;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("platform call failed: {0}")]
+    Api(String),
+
+    /// The OS denied access to an input or accessibility API.
+    ///
+    /// On macOS this means the app is missing Accessibility or Input Monitoring
+    /// permission; on Windows it usually means an elevated window is in the foreground.
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+
+    #[error("clipboard is busy or locked by another application")]
+    ClipboardBusy,
+
+    #[error("clipboard format {0} is not available")]
+    FormatUnavailable(&'static str),
+
+    #[error("capture is already running")]
+    AlreadyRunning,
+
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("not supported on this platform: {0}")]
+    Unsupported(&'static str),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Something observed by the capture layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureEvent {
+    /// An input action to forward, already normalised to the platform-neutral model.
+    Input(InputEvent),
+    /// The real local cursor moved while the local screen was active.
+    ///
+    /// Reported separately from [`InputEvent::MouseMove`] because the switch engine
+    /// needs the absolute truth: another application may have warped the cursor by
+    /// means that produce no delta.
+    CursorAt { x: i32, y: i32 },
+    /// The capture hook was torn down by the OS and had to be reinstalled.
+    ///
+    /// Windows silently unhooks a low-level hook whose callback exceeds
+    /// `LowLevelHooksTimeout`. Surfacing it lets the UI warn instead of appearing dead.
+    HookReinstalled,
+}
+
+/// Captures the physical keyboard and mouse on the server machine.
+///
+/// # Threading
+///
+/// Implementations run the OS hook on a dedicated thread and deliver events through the
+/// channel returned by [`Self::start`]. The hook callback itself must do almost nothing:
+/// on Windows a callback slower than `LowLevelHooksTimeout` is silently removed by the
+/// system, which the user experiences as input sharing "just stopping". Packaging the
+/// event and pushing it into a lock-free channel is the entire budget.
+pub trait InputCapture: Send {
+    /// Installs the hook and begins delivering events.
+    fn start(&mut self) -> Result<mpsc::UnboundedReceiver<CaptureEvent>>;
+
+    /// Removes the hook and releases the pointer if it was pinned.
+    fn stop(&mut self) -> Result<()>;
+
+    /// Switches between observing and intercepting.
+    ///
+    /// When `true`, input is consumed rather than passed to the local machine, and the
+    /// cursor is pinned in place so it cannot drift while the user drives a remote
+    /// screen. When `false`, everything passes through untouched.
+    fn set_intercepting(&mut self, intercept: bool) -> Result<()>;
+
+    fn is_intercepting(&self) -> bool;
+}
+
+/// Applies remote input to the local machine on a client.
+pub trait InputInjector: Send {
+    fn inject(&mut self, event: InputEvent) -> Result<()>;
+
+    /// Places the cursor at an absolute position, used when the pointer enters this
+    /// screen from a neighbour.
+    fn warp_cursor(&mut self, x: i32, y: i32) -> Result<()>;
+
+    /// Releases every key and button this injector is currently holding down.
+    ///
+    /// Essential on screen exit and disconnect: a modifier left latched down on an
+    /// unattended machine makes it unusable until reboot.
+    fn release_all(&mut self) -> Result<()>;
+}
+
+/// Reads and writes the system clipboard.
+pub trait ClipboardBackend: Send {
+    /// Describes what the clipboard currently holds, without moving any payload.
+    ///
+    /// Returns `None` when the clipboard holds nothing this product can transfer.
+    fn current_offer(&mut self, seq: u64) -> Result<Option<ClipboardOffer>>;
+
+    /// Reads one inline format. Not valid for [`ClipboardFormat::Files`], which streams.
+    fn read(&mut self, format: ClipboardFormat) -> Result<ClipboardPayload>;
+
+    /// Absolute paths of the files currently on the clipboard.
+    fn read_file_paths(&mut self) -> Result<Vec<PathBuf>>;
+
+    fn write(&mut self, payload: &ClipboardPayload) -> Result<()>;
+
+    /// Puts local files onto the clipboard so the user can paste them into any app.
+    fn write_files(&mut self, paths: &[PathBuf]) -> Result<()>;
+
+    /// Change counter that advances whenever the clipboard is modified.
+    ///
+    /// macOS exposes no clipboard change notification, only `NSPasteboard.changeCount`,
+    /// so the portable contract is a counter the caller polls.
+    fn change_count(&mut self) -> Result<u64>;
+}
+
+/// Size of this machine's whole virtual desktop.
+pub fn screen_geometry() -> Result<ScreenGeometry> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::screen_geometry()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::screen_geometry()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Err(Error::Unsupported("screen geometry"))
+    }
+}
+
+/// Whether the OS has granted the permissions input capture and injection require.
+///
+/// Always true on Windows. On macOS the user must grant Accessibility and Input
+/// Monitoring, and the app is dead in the water until they do - so this is checked at
+/// startup rather than failing mysteriously on the first keystroke.
+pub fn has_input_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::has_input_permission()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// Creates the input capture backend for this platform.
+///
+/// These factories are what keep `cfg` attributes out of the application layer: the
+/// server and client logic is written once against the traits above.
+pub fn new_capture() -> Result<Box<dyn InputCapture>> {
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Box::new(windows::WindowsCapture::new()?))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(macos::MacCapture::new()?))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Err(Error::Unsupported("input capture"))
+    }
+}
+
+/// Creates the input injection backend for this platform.
+pub fn new_injector() -> Result<Box<dyn InputInjector>> {
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Box::new(windows::WindowsInjector::new()?))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(macos::MacInjector::new()?))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Err(Error::Unsupported("input injection"))
+    }
+}
+
+/// Creates the clipboard backend for this platform.
+pub fn new_clipboard(screen: skm_core::screen::ScreenId) -> Result<Box<dyn ClipboardBackend>> {
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Box::new(windows::WindowsClipboard::new(screen)))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(macos::MacClipboard::new(screen)?))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = screen;
+        Err(Error::Unsupported("clipboard"))
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "skm-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+blake3 = "1.8.6"
+clap = { version = "4.5.61", features = ["derive"] }
+serde = "1.0.229"
+skm-core = { version = "0.1.0", path = "../skm-core" }
+skm-net = { version = "0.1.0", path = "../skm-net" }
+skm-platform = { version = "0.1.0", path = "../skm-platform" }
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time", "fs", "signal"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12", "logging"] }
+toml = "1.0.7"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

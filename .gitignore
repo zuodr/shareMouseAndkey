@@ -1,0 +1,35 @@
+# Rust 构建产物
+/target
+**/*.rs.bk
+
+# 本地配置与密钥（切勿入库）
+*.pem
+*.key
+*.der
+config.local.toml
+.env
+.env.*
+
+# 前端构建（若后续加入 ui）
+/ui/node_modules
+/ui/dist
+
+# IDE / 编辑器
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.cursor/
+
+# 操作系统
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 压缩包与本地二进制
+*.tar.gz
+*.zip
+*.exe
+*.pdb
+*.dll

@@ -1,0 +1,390 @@
+//! Capturing the physical keyboard and mouse with a Core Graphics event tap.
+//!
+//! # Why a dedicated thread
+//!
+//! An event tap only delivers callbacks while a `CFRunLoop` is running, so the tap owns
+//! a thread whose entire job is to run one.
+//!
+//! # Modifier keys
+//!
+//! macOS does not report Shift, Control, Option or Command as key events. They arrive as
+//! `FlagsChanged`, which says only what the *resulting* modifier state is. Whether a key
+//! went down or up has to be recovered by testing that key's bit in the new flags - and
+//! the left and right variants of each modifier are only distinguishable through the
+//! device-dependent bits, not the documented `CGEventFlags` constants.
+//!
+//! # Pointer deltas
+//!
+//! Unlike Windows, macOS reports a true hardware delta on every motion event
+//! (`MOUSE_EVENT_DELTA_X`/`Y`). The delta stays correct even while the tap swallows the
+//! event and the cursor is frozen, so no cursor re-parking trick is needed here.
+
+use super::keymap::keycode_to_hid;
+use crate::{CaptureEvent, Error, InputCapture, Result};
+use core_foundation::base::TCFType;
+use core_foundation::runloop::{CFRunLoop, CFRunLoopRef};
+use core_graphics::event::{
+    CallbackResult, CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions,
+    CGEventTapPlacement, CGEventTapProxy, CGEventType, EventField,
+};
+use skm_core::event::{InputEvent, MouseButton, WHEEL_DELTA};
+use skm_core::keycode::Modifiers;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+/// Device-dependent modifier bits, which - unlike the public `CGEventFlags` constants -
+/// distinguish the left and right key of each pair.
+///
+/// Values come from the IOKit `NX_DEVICE*` masks. Without them, releasing one Shift
+/// while the other is held would look like a press, latching the modifier down.
+const DEVICE_MODIFIER_BITS: &[(u16, u64)] = &[
+    (0x3B, 0x0000_0001), // Left Control
+    (0x38, 0x0000_0002), // Left Shift
+    (0x3C, 0x0000_0004), // Right Shift
+    (0x37, 0x0000_0008), // Left Command
+    (0x36, 0x0000_0010), // Right Command
+    (0x3A, 0x0000_0020), // Left Option
+    (0x3D, 0x0000_0040), // Right Option
+    (0x3E, 0x0000_2000), // Right Control
+];
+
+/// Whether the modifier identified by `vk` is down, given the resulting flags.
+fn modifier_is_pressed(vk: u16, flags: CGEventFlags) -> bool {
+    let bits = flags.bits();
+    if let Some((_, mask)) = DEVICE_MODIFIER_BITS.iter().find(|(k, _)| *k == vk) {
+        return bits & mask != 0;
+    }
+    // Caps Lock has no left/right variant and is reported by the documented flag.
+    if vk == 0x39 {
+        return flags.contains(CGEventFlags::CGEventFlagAlphaShift);
+    }
+    false
+}
+
+/// State the tap callback mutates. The callback is `Fn`, so interior mutability is
+/// required; it only ever runs on the tap thread, making a `RefCell` sound and free.
+struct TapState {
+    sender: mpsc::UnboundedSender<CaptureEvent>,
+    intercepting: Arc<AtomicBool>,
+    mods: Modifiers,
+    /// Top-left of the desktop bounding box; subtracted so CursorAt is 0-based.
+    origin: (i32, i32),
+}
+
+pub struct MacCapture {
+    intercepting: Arc<AtomicBool>,
+    /// Run loop of the tap thread, so `stop` can break it out of `CFRunLoopRun`.
+    runloop: Arc<AtomicPtr<std::ffi::c_void>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MacCapture {
+    pub fn new() -> Result<Self> {
+        if !super::has_input_permission() {
+            return Err(Error::PermissionDenied(
+                "Accessibility permission has not been granted".into(),
+            ));
+        }
+        Ok(Self {
+            intercepting: Arc::new(AtomicBool::new(false)),
+            runloop: Arc::new(AtomicPtr::new(std::ptr::null_mut())),
+            thread: None,
+        })
+    }
+}
+
+impl InputCapture for MacCapture {
+    fn start(&mut self) -> Result<mpsc::UnboundedReceiver<CaptureEvent>> {
+        if self.thread.is_some() {
+            return Err(Error::AlreadyRunning);
+        }
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let intercepting = Arc::clone(&self.intercepting);
+        let runloop = Arc::clone(&self.runloop);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
+
+        let handle = std::thread::Builder::new()
+            .name("skm-tap".into())
+            .spawn(move || tap_thread(tx, intercepting, runloop, ready_tx))
+            .map_err(Error::Io)?;
+
+        // Surface a permission failure here rather than as silently absent input.
+        match ready_rx.recv() {
+            Ok(Ok(())) => {
+                self.thread = Some(handle);
+                Ok(rx)
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(Error::Api("tap thread exited before signalling".into())),
+        }
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        let Some(handle) = self.thread.take() else {
+            return Ok(());
+        };
+        self.intercepting.store(false, Ordering::Release);
+
+        let ptr = self.runloop.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // SAFETY: the pointer was published by the tap thread and remains valid
+            // until that thread returns, which cannot happen before this call.
+            unsafe {
+                core_foundation::runloop::CFRunLoopStop(ptr as CFRunLoopRef);
+            }
+        }
+        let _ = handle.join();
+        Ok(())
+    }
+
+    fn set_intercepting(&mut self, intercept: bool) -> Result<()> {
+        self.intercepting.store(intercept, Ordering::Release);
+        Ok(())
+    }
+
+    fn is_intercepting(&self) -> bool {
+        self.intercepting.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for MacCapture {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+fn tap_thread(
+    sender: mpsc::UnboundedSender<CaptureEvent>,
+    intercepting: Arc<AtomicBool>,
+    runloop_slot: Arc<AtomicPtr<std::ffi::c_void>>,
+    ready: std::sync::mpsc::Sender<Result<()>>,
+) {
+    let state = RefCell::new(TapState {
+        sender,
+        intercepting,
+        mods: Modifiers::empty(),
+        origin: super::virtual_desktop_origin(),
+    });
+
+    let events = vec![
+        CGEventType::MouseMoved,
+        CGEventType::LeftMouseDragged,
+        CGEventType::RightMouseDragged,
+        CGEventType::OtherMouseDragged,
+        CGEventType::LeftMouseDown,
+        CGEventType::LeftMouseUp,
+        CGEventType::RightMouseDown,
+        CGEventType::RightMouseUp,
+        CGEventType::OtherMouseDown,
+        CGEventType::OtherMouseUp,
+        CGEventType::ScrollWheel,
+        CGEventType::KeyDown,
+        CGEventType::KeyUp,
+        CGEventType::FlagsChanged,
+    ];
+
+    // `with_enabled` creates the run loop source, attaches it, and enables the tap, then
+    // runs the closure. It also lifts the 'static requirement that plain `new` imposes,
+    // which is what lets the callback borrow `state` off this thread's stack.
+    let outcome = CGEventTap::with_enabled(
+        CGEventTapLocation::HID,
+        CGEventTapPlacement::HeadInsertEventTap,
+        // `Default` lets the callback swallow events; a listen-only tap could never stop
+        // input from also reaching the local machine.
+        CGEventTapOptions::Default,
+        events,
+        |_proxy: CGEventTapProxy, event_type: CGEventType, event: &CGEvent| {
+            handle_event(&state, event_type, event)
+        },
+        || {
+            // Publish the run loop before signalling readiness, so `stop` always has
+            // something valid to interrupt.
+            runloop_slot.store(
+                CFRunLoop::get_current().as_concrete_TypeRef() as *mut std::ffi::c_void,
+                Ordering::Release,
+            );
+            let _ = ready.send(Ok(()));
+            CFRunLoop::run_current();
+        },
+    );
+
+    if outcome.is_err() {
+        // Only reachable when the tap could not be created, in which case the closure
+        // above never ran and nobody has been told yet.
+        let _ = ready.send(Err(Error::PermissionDenied(
+            "could not create an event tap; grant Accessibility and Input Monitoring".into(),
+        )));
+    }
+    runloop_slot.store(std::ptr::null_mut(), Ordering::Release);
+}
+
+/// Translates one tapped event, reporting whether to keep or swallow it.
+fn handle_event(
+    state: &RefCell<TapState>,
+    event_type: CGEventType,
+    event: &CGEvent,
+) -> CallbackResult {
+    let Ok(mut state) = state.try_borrow_mut() else {
+        // Re-entrancy would mean the callback interrupted itself; pass the event through
+        // rather than risk eating input.
+        return CallbackResult::Keep;
+    };
+    let intercepting = state.intercepting.load(Ordering::Acquire);
+
+    let captured = match event_type {
+        CGEventType::MouseMoved
+        | CGEventType::LeftMouseDragged
+        | CGEventType::RightMouseDragged
+        | CGEventType::OtherMouseDragged => {
+            let dx = event.get_integer_value_field(EventField::MOUSE_EVENT_DELTA_X) as i32;
+            let dy = event.get_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y) as i32;
+
+            if intercepting {
+                (dx != 0 || dy != 0).then_some(CaptureEvent::Input(InputEvent::MouseMove {
+                    dx,
+                    dy,
+                }))
+            } else {
+                let point = event.location();
+                Some(CaptureEvent::CursorAt {
+                    x: point.x as i32 - state.origin.0,
+                    y: point.y as i32 - state.origin.1,
+                })
+            }
+        }
+
+        CGEventType::LeftMouseDown => button_event(MouseButton::Left, true),
+        CGEventType::LeftMouseUp => button_event(MouseButton::Left, false),
+        CGEventType::RightMouseDown => button_event(MouseButton::Right, true),
+        CGEventType::RightMouseUp => button_event(MouseButton::Right, false),
+        CGEventType::OtherMouseDown | CGEventType::OtherMouseUp => {
+            let number = event.get_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER);
+            let button = match number {
+                2 => MouseButton::Middle,
+                3 => MouseButton::Back,
+                4 => MouseButton::Forward,
+                // An unrecognised button is passed through untouched rather than
+                // guessed at, which would fire the wrong action on the remote machine.
+                _ => return CallbackResult::Keep,
+            };
+            button_event(button, matches!(event_type, CGEventType::OtherMouseDown))
+        }
+
+        CGEventType::ScrollWheel => {
+            // Scroll wheel deltas are in lines; convert to the Windows notch unit used
+            // on the wire so both platforms agree on scroll magnitude.
+            let dy = event.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1)
+                as i32;
+            let dx = event.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2)
+                as i32;
+            (dx != 0 || dy != 0).then_some(CaptureEvent::Input(InputEvent::MouseWheel {
+                dx: dx * WHEEL_DELTA,
+                dy: dy * WHEEL_DELTA,
+            }))
+        }
+
+        CGEventType::KeyDown | CGEventType::KeyUp => {
+            let vk = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
+            let Some(code) = keycode_to_hid(vk) else {
+                return CallbackResult::Keep;
+            };
+            let pressed = matches!(event_type, CGEventType::KeyDown);
+            let repeat = event.get_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT) != 0;
+
+            if pressed && code.raw() == 0x39 {
+                state.mods.toggle(Modifiers::CAPS_LOCK);
+            }
+            Some(CaptureEvent::Input(InputEvent::Key {
+                code,
+                pressed,
+                repeat,
+                mods: state.mods,
+            }))
+        }
+
+        CGEventType::FlagsChanged => {
+            let vk = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
+            let Some(code) = keycode_to_hid(vk) else {
+                return CallbackResult::Keep;
+            };
+            let pressed = modifier_is_pressed(vk, event.get_flags());
+
+            if let Some(bit) = code.modifier_bit() {
+                state.mods.set(bit, pressed);
+            }
+            Some(CaptureEvent::Input(InputEvent::Key {
+                code,
+                pressed,
+                repeat: false,
+                mods: state.mods,
+            }))
+        }
+
+        _ => None,
+    };
+
+    if let Some(ev) = captured {
+        // Unbounded, so the callback never blocks waiting on a slow consumer.
+        let _ = state.sender.send(ev);
+    }
+
+    if intercepting {
+        CallbackResult::Drop
+    } else {
+        CallbackResult::Keep
+    }
+}
+
+fn button_event(button: MouseButton, pressed: bool) -> Option<CaptureEvent> {
+    Some(CaptureEvent::Input(InputEvent::MouseButton {
+        button,
+        pressed,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_modifier_has_a_distinct_device_bit() {
+        // Overlapping masks would make one modifier's release look like another's press.
+        let mut seen = Vec::new();
+        for (_, mask) in DEVICE_MODIFIER_BITS {
+            assert!(!seen.contains(mask), "duplicate device mask {mask:#x}");
+            seen.push(*mask);
+        }
+        assert_eq!(seen.len(), 8, "all eight modifier keys must be covered");
+    }
+
+    #[test]
+    fn left_and_right_variants_use_different_bits() {
+        let bit = |vk: u16| {
+            DEVICE_MODIFIER_BITS
+                .iter()
+                .find(|(k, _)| *k == vk)
+                .map(|(_, m)| *m)
+                .unwrap()
+        };
+        // Left and right Shift must be separable, or releasing one latches the other.
+        assert_ne!(bit(0x38), bit(0x3C));
+        assert_ne!(bit(0x3B), bit(0x3E));
+        assert_ne!(bit(0x37), bit(0x36));
+        assert_ne!(bit(0x3A), bit(0x3D));
+    }
+
+    #[test]
+    fn every_device_bit_maps_to_a_known_modifier_key() {
+        use super::super::keymap::keycode_to_hid;
+        for (vk, _) in DEVICE_MODIFIER_BITS {
+            let code = keycode_to_hid(*vk).expect("modifier must be in the key table");
+            assert!(
+                code.is_modifier(),
+                "virtual key {vk:#04x} should map to a modifier usage"
+            );
+        }
+    }
+}

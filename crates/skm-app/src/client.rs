@@ -1,0 +1,240 @@
+//! A machine that receives input from the server and applies it locally.
+
+use crate::config::{config_dir, PeerStore};
+use crate::pairing;
+use crate::session::ClipboardSession;
+use crate::transfer;
+use crate::{resolve_address, ClientArgs};
+use anyhow::Context;
+use skm_core::proto::{Hello, Platform, Refusal, PROTOCOL_VERSION};
+use skm_core::screen::ScreenId;
+use skm_core::Message;
+use skm_net::{FrameReader, FrameWriter, PeerFingerprint, TlsIdentity, TrustPolicy};
+use std::sync::Arc;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::TlsConnector;
+use skm_platform::InputInjector;
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+
+const CLIPBOARD_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Delay between reconnection attempts.
+///
+/// A client is expected to outlive any single server session - the other machine may
+/// reboot - so losing the link is routine rather than fatal.
+const RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+
+pub async fn run(args: ClientArgs) -> anyhow::Result<()> {
+    let screen = ScreenId::new(&args.name);
+    let target = resolve_address(&args.connect)?;
+    let download_dir = args
+        .download_dir
+        .unwrap_or_else(transfer::default_download_dir);
+
+    let dir = config_dir();
+    let tls = Arc::new(
+        TlsIdentity::load_or_create(&dir, &args.name).context("loading machine certificate")?,
+    );
+    tracing::info!(fingerprint = %tls.fingerprint(), "this machine's identity");
+
+    loop {
+        match connect_and_serve(&screen, &target, &download_dir, &tls, &dir, args.pair).await {
+            Ok(()) => tracing::info!("server closed the connection"),
+            Err(e) => tracing::warn!(error = %e, "connection ended"),
+        }
+        tracing::info!(delay = ?RECONNECT_DELAY, "reconnecting");
+        tokio::time::sleep(RECONNECT_DELAY).await;
+    }
+}
+
+async fn connect_and_serve(
+    screen: &ScreenId,
+    target: &str,
+    download_dir: &std::path::Path,
+    tls: &Arc<TlsIdentity>,
+    config_dir: &std::path::Path,
+    pair_mode: bool,
+) -> anyhow::Result<()> {
+    let geometry = skm_platform::screen_geometry().context("reading screen geometry")?;
+    let mut store = PeerStore::load(config_dir).context("loading paired machines")?;
+
+    // The server's name is only learned from its Welcome, so at TLS time the client can
+    // only ask whether the certificate belongs to some machine it has already paired
+    // with. The name binding is checked immediately afterwards.
+    let policy = if pair_mode {
+        TrustPolicy::FirstUse
+    } else {
+        let known = store.fingerprints();
+        if known.is_empty() {
+            anyhow::bail!(
+                "this machine has not been paired with any server.\n\
+                 Start both sides once with --pair."
+            );
+        }
+        TrustPolicy::PinnedAny(known)
+    };
+
+    let connector = TlsConnector::from(Arc::new(
+        tls.client_config(policy, PeerFingerprint::new())
+            .context("building the TLS configuration")?,
+    ));
+
+    let stream = TcpStream::connect(target)
+        .await
+        .with_context(|| format!("connecting to {target}"))?;
+    stream.set_nodelay(true)?;
+
+    let sni = ServerName::try_from(skm_net::tls::SNI_NAME)?.to_owned();
+    let tls_stream = connector
+        .connect(sni, stream)
+        .await
+        .context("TLS handshake with the server failed")?;
+
+    let server_fp = {
+        let (_, conn) = tls_stream.get_ref();
+        pairing::peer_fingerprint(conn.peer_certificates())?
+    };
+
+    let (read_half, write_half) = tokio::io::split(tls_stream);
+    let mut reader = FrameReader::new(read_half);
+    let mut writer = FrameWriter::new(write_half);
+
+    writer
+        .write_message(&Message::Hello(Hello {
+            protocol_version: PROTOCOL_VERSION,
+            screen_id: screen.clone(),
+            geometry,
+            platform: Platform::current(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+        }))
+        .await?;
+
+    match reader.read_message().await? {
+        Message::Welcome(welcome) => {
+            let name = welcome.server_screen.as_str();
+            // Bind the certificate to the name the server just claimed, so a different
+            // paired machine cannot pose as this server.
+            match pairing::decide(store.get(name).as_ref(), &server_fp, pair_mode) {
+                pairing::PairingDecision::Accept => {}
+                pairing::PairingDecision::NeedsConfirmation => {
+                    if !pairing::confirm(tls.fingerprint(), &server_fp, name).await? {
+                        anyhow::bail!("pairing with '{name}' was declined");
+                    }
+                    store.pair(name, &server_fp)?;
+                    tracing::info!(server = name, "paired and remembered");
+                }
+                pairing::PairingDecision::RejectUnknown => {
+                    anyhow::bail!("{}", pairing::unknown_peer_help(name));
+                }
+                pairing::PairingDecision::RejectMismatch { expected, got } => {
+                    anyhow::bail!(
+                        "certificate for server '{name}' does not match the paired one.\n\
+                         expected {expected}\n\
+                         got      {got}"
+                    );
+                }
+            }
+
+            tracing::info!(
+                server = %welcome.server_screen,
+                platform = ?welcome.server_platform,
+                modifier_swap = welcome.modifier_swap,
+                "connected"
+            );
+        }
+        Message::Refuse(Refusal::ProtocolMismatch { expected, got }) => {
+            anyhow::bail!(
+                "the server speaks protocol {expected} but this build speaks {got}; \
+                 update both machines to the same version"
+            );
+        }
+        Message::Refuse(reason) => anyhow::bail!("server refused the connection: {reason:?}"),
+        other => anyhow::bail!("unexpected reply to Hello: {other:?}"),
+    }
+
+    let mut injector = skm_platform::new_injector().context("preparing input injection")?;
+    let clipboard = skm_platform::new_clipboard(screen.clone()).context("opening clipboard")?;
+    let mut session = ClipboardSession::new(clipboard, download_dir.to_path_buf()).await?;
+
+    // Outbound queue, so clipboard replies and file chunks never block the read loop.
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            if writer.write_message(&msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut poll = tokio::time::interval(CLIPBOARD_POLL);
+    let result = loop {
+        tokio::select! {
+            biased;
+
+            _ = std::future::ready(()), if session.has_outgoing() => {
+                for msg in session.pump_outgoing().await? {
+                    let _ = out_tx.send(msg);
+                }
+            }
+
+            incoming = reader.read_message() => {
+                match incoming {
+                    Ok(msg) => {
+                        if let Err(e) = apply(msg, &mut injector, &mut session, &out_tx).await {
+                            break Err(e);
+                        }
+                    }
+                    Err(skm_net::Error::PeerClosed) => break Ok(()),
+                    Err(e) => break Err(anyhow::Error::from(e)),
+                }
+            }
+
+            _ = poll.tick() => {
+                if let Some(announcement) = session.poll_local().await? {
+                    let _ = out_tx.send(announcement);
+                }
+            }
+        }
+    };
+
+    // Whatever went wrong, nothing may be left held down on this machine.
+    let _ = injector.release_all();
+    writer_task.abort();
+    result
+}
+
+async fn apply(
+    msg: Message,
+    injector: &mut Box<dyn InputInjector>,
+    session: &mut ClipboardSession,
+    out: &mpsc::UnboundedSender<Message>,
+) -> anyhow::Result<()> {
+    match msg {
+        Message::Input(event) => {
+            if let Err(e) = injector.inject(event) {
+                // A blocked injection (an elevated window has focus) must not kill the
+                // session - the next event may well succeed.
+                tracing::debug!(error = %e, "injection was rejected");
+            }
+        }
+        Message::Enter { x, y, .. } => {
+            injector.warp_cursor(x, y)?;
+            tracing::debug!(x, y, "pointer entered this screen");
+        }
+        Message::Leave | Message::ReleaseAll => {
+            let _ = injector.release_all();
+            tracing::debug!("pointer left this screen");
+        }
+        Message::Ping { nonce } => {
+            let _ = out.send(Message::Pong { nonce });
+        }
+        Message::Refuse(reason) => anyhow::bail!("server ended the session: {reason:?}"),
+        clipboard_or_file => {
+            for reply in session.handle(clipboard_or_file).await? {
+                let _ = out.send(reply);
+            }
+        }
+    }
+    Ok(())
+}

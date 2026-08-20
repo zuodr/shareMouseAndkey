@@ -1,0 +1,250 @@
+//! Command-line entry point for the shared keyboard and mouse.
+//!
+//! One binary serves both roles. The *server* owns the physical keyboard and mouse and
+//! forwards them; a *client* receives input and applies it locally. Both ends
+//! synchronise the clipboard in either direction.
+
+mod client;
+mod config;
+mod pairing;
+mod session;
+mod clipboard_sync;
+mod server;
+mod transfer;
+
+use clap::{Parser, Subcommand};
+use skm_core::screen::Edge;
+use std::net::SocketAddr;
+
+/// Default port. Chosen to sit alongside the conventional KVM-software range without
+/// colliding with an installed Synergy or Barrier on the same machine.
+const DEFAULT_PORT: u16 = 24810;
+
+#[derive(Parser)]
+#[command(name = "skm", version, about = "Share one keyboard and mouse across machines")]
+struct Cli {
+    /// Increase log detail; repeat for more.
+    #[arg(short, long, action = clap::ArgAction::Count, global = true)]
+    verbose: u8,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run on the machine whose keyboard and mouse are being shared.
+    Server(ServerArgs),
+    /// Run on a machine that receives input from the server.
+    Client(ClientArgs),
+    /// List the machines this one has paired with.
+    Peers,
+    /// Forget a pairing, so the machine must pair again before reconnecting.
+    Unpair {
+        /// Screen name of the machine to forget.
+        name: String,
+    },
+}
+
+#[derive(Parser)]
+struct ServerArgs {
+    /// Name identifying this machine's screen.
+    #[arg(long, default_value = "server")]
+    name: String,
+
+    /// Address to listen on.
+    #[arg(long, default_value_t = SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT)))]
+    listen: SocketAddr,
+
+    /// Screen reached by pushing off the right edge.
+    #[arg(long, value_name = "SCREEN")]
+    right: Option<String>,
+
+    /// Screen reached by pushing off the left edge.
+    #[arg(long, value_name = "SCREEN")]
+    left: Option<String>,
+
+    /// Screen reached by pushing off the top edge.
+    #[arg(long, value_name = "SCREEN")]
+    top: Option<String>,
+
+    /// Screen reached by pushing off the bottom edge.
+    #[arg(long, value_name = "SCREEN")]
+    bottom: Option<String>,
+
+    /// Pixels of sustained push needed before the pointer crosses to another screen.
+    #[arg(long, default_value_t = skm_core::fsm::DEFAULT_EDGE_RESISTANCE)]
+    edge_resistance: i32,
+
+    /// Do not translate Ctrl and Command between Windows and macOS.
+    #[arg(long)]
+    no_modifier_swap: bool,
+
+    /// Allow a new machine to pair. Required the first time two machines connect.
+    #[arg(long)]
+    pair: bool,
+}
+
+impl ServerArgs {
+    /// The configured edges, paired with the screen each one leads to.
+    fn links(&self) -> Vec<(Edge, String)> {
+        [
+            (Edge::Right, &self.right),
+            (Edge::Left, &self.left),
+            (Edge::Top, &self.top),
+            (Edge::Bottom, &self.bottom),
+        ]
+        .into_iter()
+        .filter_map(|(edge, name)| name.as_ref().map(|n| (edge, n.clone())))
+        .collect()
+    }
+}
+
+#[derive(Parser)]
+struct ClientArgs {
+    /// Name identifying this machine's screen. Must match the name the server links to.
+    #[arg(long, default_value = "client")]
+    name: String,
+
+    /// Address of the server, as `host` or `host:port`.
+    #[arg(long, value_name = "HOST[:PORT]")]
+    connect: String,
+
+    /// Directory for files received through the clipboard.
+    #[arg(long)]
+    download_dir: Option<std::path::PathBuf>,
+
+    /// Allow pairing with a server this machine has not connected to before.
+    #[arg(long)]
+    pair: bool,
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    init_logging(cli.verbose);
+
+    // These inspect stored state only, so they run before any permission check and
+    // without starting a runtime.
+    match &cli.command {
+        Command::Peers => return list_peers(),
+        Command::Unpair { name } => return unpair(name),
+        _ => {}
+    }
+
+    // Fail early and clearly rather than appearing to work but never seeing a keystroke.
+    if !skm_platform::has_input_permission() {
+        anyhow::bail!(
+            "input permission has not been granted.\n\
+             On macOS, enable this app under System Settings > Privacy & Security >\n\
+             Accessibility, and again under Input Monitoring, then restart it."
+        );
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    match cli.command {
+        Command::Server(args) => runtime.block_on(server::run(args)),
+        Command::Client(args) => runtime.block_on(client::run(args)),
+        // Handled above, before the runtime was built.
+        Command::Peers | Command::Unpair { .. } => unreachable!(),
+    }
+}
+
+fn list_peers() -> anyhow::Result<()> {
+    let dir = config::config_dir();
+    let store = config::PeerStore::load(&dir)?;
+
+    let names: Vec<&str> = store.names().collect();
+    if names.is_empty() {
+        println!("尚未与任何机器配对。首次连接时两端都加 --pair。");
+        return Ok(());
+    }
+
+    println!("已配对的机器（{}）：", dir.display());
+    for name in names {
+        // Showing the fingerprint lets the user compare it against the other machine
+        // when diagnosing a refused connection.
+        let fingerprint = store
+            .get(name)
+            .map(|f| f.to_display_groups())
+            .unwrap_or_else(|| "<无法解析>".into());
+        println!("  {name:<16} {fingerprint}");
+    }
+    Ok(())
+}
+
+fn unpair(name: &str) -> anyhow::Result<()> {
+    let dir = config::config_dir();
+    let mut store = config::PeerStore::load(&dir)?;
+
+    if !store.is_paired(name) {
+        println!("'{name}' 本来就没有配对，无需处理。");
+        return Ok(());
+    }
+    store.forget(name)?;
+    println!("已移除与 '{name}' 的配对，下次连接需要重新配对。");
+    Ok(())
+}
+
+fn init_logging(verbosity: u8) {
+    let level = match verbosity {
+        0 => "skm_app=info,skm_net=warn,skm_platform=warn",
+        1 => "skm_app=debug,skm_net=debug,skm_platform=debug",
+        _ => "trace",
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| level.into()),
+        )
+        .with_target(false)
+        .init();
+}
+
+/// Appends the default port when the user gave only a host.
+pub fn resolve_address(input: &str) -> anyhow::Result<String> {
+    if input.contains(':') && !input.ends_with(']') {
+        Ok(input.to_string())
+    } else {
+        Ok(format!("{input}:{DEFAULT_PORT}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_host_gains_the_default_port() {
+        assert_eq!(
+            resolve_address("192.168.1.10").unwrap(),
+            format!("192.168.1.10:{DEFAULT_PORT}")
+        );
+    }
+
+    #[test]
+    fn an_explicit_port_is_preserved() {
+        assert_eq!(resolve_address("10.0.0.5:9999").unwrap(), "10.0.0.5:9999");
+    }
+
+    #[test]
+    fn links_collect_only_configured_edges() {
+        let args = ServerArgs {
+            name: "win".into(),
+            listen: SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT)),
+            right: Some("mac".into()),
+            left: None,
+            top: None,
+            bottom: Some("linux".into()),
+            edge_resistance: 24,
+            no_modifier_swap: false,
+            pair: false,
+        };
+        let links = args.links();
+        assert_eq!(links.len(), 2);
+        assert!(links.contains(&(Edge::Right, "mac".to_string())));
+        assert!(links.contains(&(Edge::Bottom, "linux".to_string())));
+    }
+}
