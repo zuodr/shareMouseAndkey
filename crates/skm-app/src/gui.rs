@@ -1,4 +1,4 @@
-//! Desktop window: pick a role, fill in the other machine, click start.
+﻿//! Desktop window: pick a role, fill in the other machine, click start.
 
 use crate::config::{config_dir, PeerStore};
 use crate::pairing::{self, PairAsk};
@@ -9,7 +9,9 @@ use eframe::egui::{
     Sense, Shadow, Stroke, StrokeKind, Ui, Vec2,
 };
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::Arc;
 use std::time::Duration;
 
 const BG: Color32 = Color32::from_rgb(246, 247, 249);
@@ -32,11 +34,18 @@ pub fn run() -> anyhow::Result<()> {
     let (pair_tx, pair_rx) = mpsc::channel::<PairAsk>();
     pairing::install_gui_prompt(pair_tx);
 
+    let mut viewport = egui::ViewportBuilder::default()
+        // 主机模式下要同时容纳方位选择、多个网卡地址和日志面板，之前的高度
+        // 会把「开始共享」挤到滚动区之外。
+        .with_inner_size([800.0, 800.0])
+        .with_min_inner_size([660.0, 560.0])
+        .with_title("SKM");
+    if let Some(icon) = app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([760.0, 580.0])
-            .with_min_inner_size([640.0, 440.0])
-            .with_title("SKM"),
+        viewport,
         centered: true,
         ..Default::default()
     };
@@ -47,7 +56,7 @@ pub fn run() -> anyhow::Result<()> {
         Box::new(move |cc| {
             install_cjk_fonts(&cc.egui_ctx);
             apply_theme(&cc.egui_ctx);
-            Ok(Box::new(SkmGui::new(pair_rx)))
+            Ok(Box::new(SkmGui::new(pair_rx, cc.egui_ctx.clone())))
         }),
     )
     .map_err(|e| anyhow::anyhow!("窗口启动失败: {e}"))
@@ -63,13 +72,36 @@ struct SkmGui {
     pausing: bool,
     auto_started: bool,
     error: Option<String>,
-    lan_ip: String,
+    lan_addresses: Vec<LanAddress>,
     stop_tx: Option<tokio::sync::watch::Sender<bool>>,
+    tray: Option<TrayHandle>,
+    /// 窗口是否已收进通知区域。共享在此期间照常运行。
+    ///
+    /// 与心跳线程共享：隐藏之后 eframe 不会再自行重绘，需要有人从外部把
+    /// UI 线程唤起来取托盘事件。
+    hidden: Arc<AtomicBool>,
 }
 
 impl SkmGui {
-    fn new(pair_rx: mpsc::Receiver<PairAsk>) -> Self {
+    fn new(pair_rx: mpsc::Receiver<PairAsk>, ctx: egui::Context) -> Self {
         let (session_tx, session_rx) = mpsc::channel();
+        let hidden = Arc::new(AtomicBool::new(false));
+
+        // 隐藏期间界面不再变化，egui 也就不再重绘，poll_tray 便无人调用 ——
+        // 托盘图标会点不动，窗口再也唤不回来。这个心跳只在隐藏时唤醒 UI 线程。
+        {
+            let hidden = Arc::clone(&hidden);
+            let ctx = ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("skm-tray-wake".into())
+                .spawn(move || loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if hidden.load(Ordering::Relaxed) {
+                        ctx.request_repaint();
+                    }
+                });
+        }
+
         Self {
             settings: Settings::load(),
             pair_rx,
@@ -80,8 +112,10 @@ impl SkmGui {
             pausing: false,
             auto_started: false,
             error: None,
-            lan_ip: guess_lan_ip().unwrap_or_else(|| "无法检测".into()),
+            lan_addresses: list_lan_addresses(),
             stop_tx: None,
+            tray: create_tray(),
+            hidden,
         }
     }
 
@@ -167,6 +201,54 @@ impl SkmGui {
         }
     }
 
+    /// 收进通知区域：窗口隐藏，任务栏按钮随之消失，共享继续运行。
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        if self.tray.is_none() {
+            // 没有托盘图标就藏起来的话，窗口将再也无法被唤回。
+            return;
+        }
+        self.hidden.store(true, Ordering::Relaxed);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        crate::logbuf::note("已转入后台，可从右下角托盘图标唤回窗口。");
+    }
+
+    fn restore_from_tray(&mut self, ctx: &egui::Context) {
+        self.hidden.store(false, Ordering::Relaxed);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// 处理托盘的点击与菜单选择。
+    ///
+    /// 窗口隐藏后 egui 不会因为界面变化而重绘，全靠 update 里那个固定间隔的
+    /// request_repaint 把这里带起来，否则点击托盘将毫无反应。
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        let Some(tray) = &self.tray else {
+            return;
+        };
+        let (show_id, quit_id) = (tray.show_id.clone(), tray.quit_id.clone());
+
+        while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
+            // 只认左键按下：鼠标划过与右键要留给菜单。
+            if let tray_icon::TrayIconEvent::Click {
+                button: tray_icon::MouseButton::Left,
+                button_state: tray_icon::MouseButtonState::Down,
+                ..
+            } = event
+            {
+                self.restore_from_tray(ctx);
+            }
+        }
+
+        while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
+            if event.id == show_id {
+                self.restore_from_tray(ctx);
+            } else if event.id == quit_id {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
     fn peers(&self) -> Vec<String> {
         PeerStore::load(&config_dir())
             .ok()
@@ -178,6 +260,12 @@ impl SkmGui {
 impl eframe::App for SkmGui {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_session();
+        self.poll_tray(ctx);
+
+        // 隐藏期间不必绘制界面，托盘事件已在上面取过了。
+        if self.hidden.load(Ordering::Relaxed) {
+            return;
+        }
 
         if self.settings.auto_start && !self.auto_started && !self.running {
             self.auto_started = true;
@@ -234,9 +322,38 @@ impl eframe::App for SkmGui {
                         layout_picker(ui, &mut self.settings);
                     });
                     ui.add_space(12.0);
-                    section_label(ui, "本机地址（填到 Mac 上）");
+                    ui.horizontal(|ui| {
+                        section_label(ui, "本机地址（填到 Mac 上）");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ghost_link(ui, "刷新").clicked() {
+                                self.lan_addresses = list_lan_addresses();
+                                // 地址通常不会变，界面看不出差别。没有这条回执，
+                                // 点了就像没反应。
+                                crate::logbuf::note(&format!(
+                                    "已重新检测网络地址，共 {} 个",
+                                    self.lan_addresses.len()
+                                ));
+                            }
+                        });
+                    });
                     ui.add_space(6.0);
-                    ip_row(ui, &self.lan_ip);
+                    if self.lan_addresses.is_empty() {
+                        alert(ui, WARN, WARN_DIM, "没有检测到可用的网络地址。");
+                    } else {
+                        for addr in &self.lan_addresses {
+                            ip_row(ui, addr);
+                            ui.add_space(6.0);
+                        }
+                        if self.lan_addresses.len() > 1 {
+                            ui.label(
+                                egui::RichText::new(
+                                    "有多个地址时，选与 Mac 处在同一网络的那个；VPN 与虚拟机网卡填了连不通。",
+                                )
+                                .size(12.0)
+                                .color(MUTED),
+                            );
+                        }
+                    }
                 } else {
                     section_label(ui, "主机地址");
                     ui.add_space(6.0);
@@ -298,14 +415,29 @@ impl eframe::App for SkmGui {
                 }
 
                 ui.add_space(14.0);
-                if self.running {
-                    let label = if self.pausing { "正在暂停…" } else { "暂停" };
-                    if outline_button(ui, label, !self.pausing).clicked() {
-                        self.pause();
+                ui.horizontal(|ui| {
+                    // 没有托盘图标就不提供收起功能：窗口藏起来将唤不回来。
+                    let has_tray = self.tray.is_some();
+                    let gap = ui.spacing().item_spacing.x;
+                    let secondary_w = if has_tray { 132.0 } else { 0.0 };
+                    let main_w = (ui.available_width() - secondary_w - if has_tray { gap } else { 0.0 })
+                        .max(140.0);
+
+                    if self.running {
+                        let label = if self.pausing { "正在暂停…" } else { "暂停" };
+                        if outline_button(ui, label, !self.pausing, main_w).clicked() {
+                            self.pause();
+                        }
+                    } else if primary_button(ui, "开始共享", true, main_w).clicked() {
+                        self.start();
                     }
-                } else if primary_button(ui, "开始共享", true).clicked() {
-                    self.start();
-                }
+
+                    if has_tray
+                        && outline_button(ui, "转入后台", true, secondary_w).clicked()
+                    {
+                        self.hide_to_tray(ui.ctx());
+                    }
+                });
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new("在 Mac 上：Windows 的 Ctrl = Mac 的 Command。")
@@ -496,6 +628,17 @@ fn apply_theme(ctx: &egui::Context) {
     style.visuals.menu_corner_radius = CornerRadius::same(10);
     style.visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
     style.visuals.window_shadow = Shadow::NONE;
+    // 默认 floating 滚动条会叠在文字和「复制」按钮上，而且前景色接近纯黑。
+    // 改成占位的细条，内容往左让开，滚动时不再挡住界面。
+    style.spacing.scroll = {
+        let mut scroll = egui::style::ScrollStyle::solid();
+        scroll.bar_width = 6.0;
+        scroll.bar_inner_margin = 10.0;
+        scroll.bar_outer_margin = 2.0;
+        scroll.handle_min_length = 24.0;
+        scroll.foreground_color = true;
+        scroll
+    };
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
     style.spacing.button_padding = Vec2::new(12.0, 7.0);
     style.spacing.indent = 12.0;
@@ -656,24 +799,35 @@ fn compact_choice(ui: &mut Ui, text: &str, selected: bool) -> egui::Response {
         .interact(Sense::click())
 }
 
-fn ip_row(ui: &mut Ui, ip: &str) {
+fn ip_row(ui: &mut Ui, addr: &LanAddress) {
     Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(14, 12))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
+            // 一律用 label 直接排，不要嵌套 with_layout：被嵌套的布局会去分配
+            // available_width / available_height，在滚动区里那就是「剩下的全部
+            // 空间」，于是第一行把整块区域吃光。label 只占自身内容的大小。
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(ip)
-                        .size(18.0)
-                        .strong()
+                    egui::RichText::new(&addr.ip)
+                        .size(15.0)
                         .family(FontFamily::Monospace)
                         .color(TEXT),
                 );
+                ui.add_space(8.0);
+                // 网卡名是用户区分真实网络与虚拟网卡的唯一线索。
+                ui.label(
+                    egui::RichText::new(&addr.interface)
+                        .size(12.0)
+                        .color(MUTED),
+                );
+                // 右对齐只包住按钮本身，高度由按钮决定。
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if small_button(ui, "复制").clicked() {
-                        ui.ctx().copy_text(ip.to_string());
+                        ui.ctx().copy_text(addr.ip.clone());
+                        crate::logbuf::note(&format!("已复制地址 {}", addr.ip));
                     }
                 });
             });
@@ -757,13 +911,17 @@ fn log_panel(ui: &mut Ui) {
         });
 }
 
-fn primary_button(ui: &mut Ui, text: &str, enabled: bool) -> egui::Response {
+/// 主按钮。宽度由调用方给出。
+///
+/// 不用 `available_width`：那是「本行剩余全部宽度」，两个按钮并排时先画的会把
+/// 后面的挤没，文字被裁掉。
+fn primary_button(ui: &mut Ui, text: &str, enabled: bool, width: f32) -> egui::Response {
     let sense = if enabled {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), sense);
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(width, 46.0), sense);
     let hovered = enabled && response.hovered();
     let fill = if !enabled {
         SURFACE2
@@ -788,13 +946,14 @@ fn primary_button(ui: &mut Ui, text: &str, enabled: bool) -> egui::Response {
     response
 }
 
-fn outline_button(ui: &mut Ui, text: &str, enabled: bool) -> egui::Response {
+/// 次要按钮。宽度由调用方给出，理由同 [`primary_button`]。
+fn outline_button(ui: &mut Ui, text: &str, enabled: bool, width: f32) -> egui::Response {
     let sense = if enabled {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), sense);
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(width, 46.0), sense);
     let hovered = enabled && response.hovered();
     let fill = if hovered { ACCENT_DIM } else { SURFACE };
     let stroke = Stroke::new(1.0_f32, if enabled { ACCENT } else { BORDER });
@@ -906,10 +1065,60 @@ fn client_args(settings: &Settings) -> ClientArgs {
     }
 }
 
-fn guess_lan_ip() -> Option<String> {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("8.8.8.8:80").ok()?;
-    Some(socket.local_addr().ok()?.ip().to_string())
+/// 本机的一个可用地址。
+#[derive(Clone)]
+struct LanAddress {
+    /// 网卡的名称。列出来是为了让用户认出哪个是自己真正在用的网络 ——
+    /// 单看 IP 分不出「以太网」和 VPN 虚拟网卡。
+    interface: String,
+    ip: String,
+}
+
+/// 列出本机所有可用于局域网连接的 IPv4 地址。
+///
+/// 不能只取一个：早先的做法是用 UDP 连一个外网地址、回读本地端点，那拿到的是
+/// *路由表选中* 的网卡。装了 VPN 或虚拟机时，被选中的往往是虚拟网卡，填到对面
+/// 机器上根本连不通。真实网卡是哪张只有用户知道，所以全列出来由他挑。
+fn list_lan_addresses() -> Vec<LanAddress> {
+    let Ok(interfaces) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+
+    let mut out: Vec<LanAddress> = interfaces
+        .into_iter()
+        .filter(|i| !i.is_loopback())
+        .filter_map(|i| match i.addr {
+            // 只要 IPv4：配对流程与手册都以 IPv4 表述，混入 IPv6 只会让人困惑。
+            if_addrs::IfAddr::V4(v4) => Some(LanAddress {
+                interface: i.name,
+                ip: v4.ip.to_string(),
+            }),
+            if_addrs::IfAddr::V6(_) => None,
+        })
+        // 169.254.x.x 是 DHCP 失败后自动分配的，永远连不通。
+        .filter(|a| !a.ip.starts_with("169.254."))
+        .collect();
+
+    out.sort_by(|a, b| {
+        lan_rank(&a.ip)
+            .cmp(&lan_rank(&b.ip))
+            .then_with(|| a.ip.cmp(&b.ip))
+    });
+    out
+}
+
+/// 排序权重，越小越可能是用户真正的局域网地址。
+///
+/// 只是把最可能的排在最前，不做过滤：三个网段都是合法的私有地址，
+/// 猜错而把正确的那个藏起来，比多列一行糟糕得多。
+fn lan_rank(ip: &str) -> u8 {
+    if ip.starts_with("192.168.") {
+        0 // 家庭与办公路由器的默认网段
+    } else if ip.starts_with("10.") {
+        1 // 企业网，也常见于 VPN
+    } else {
+        2 // 172.16-31 多被 Docker、WSL 与虚拟网卡占用
+    }
 }
 
 /// 系统记录输入权限时所针对的对象。
@@ -933,6 +1142,67 @@ fn permission_subject() -> &'static str {
     {
         "本程序"
     }
+}
+
+/// 图标的原始 RGBA 像素，窗口与托盘共用同一份。
+fn icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    let bytes = include_bytes!("../../../assets/icon.png");
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Some((img.into_raw(), w, h))
+}
+
+/// 窗口左上角与任务栏显示的图标。
+///
+/// 与编译进可执行文件的那份是两回事：资源里的图标决定文件在资源管理器中的样子，
+/// 这一份决定窗口运行起来的样子，两者都要给。
+fn app_icon() -> Option<egui::IconData> {
+    let (rgba, width, height) = icon_rgba()?;
+    Some(egui::IconData {
+        rgba,
+        width,
+        height,
+    })
+}
+
+/// 托盘图标及其菜单项的标识。
+struct TrayHandle {
+    /// 必须持有：一旦释放，图标会立刻从通知区域消失。
+    _icon: tray_icon::TrayIcon,
+    show_id: tray_icon::menu::MenuId,
+    quit_id: tray_icon::menu::MenuId,
+}
+
+/// 在通知区域创建图标。失败时返回 None —— 没有托盘只是少一个便利功能，
+/// 不该让整个程序起不来。
+fn create_tray() -> Option<TrayHandle> {
+    use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
+
+    let (rgba, width, height) = icon_rgba()?;
+    let icon = tray_icon::Icon::from_rgba(rgba, width, height).ok()?;
+
+    let menu = Menu::new();
+    let show = MenuItem::new("显示窗口", true, None);
+    let quit = MenuItem::new("退出", true, None);
+    menu.append(&show).ok()?;
+    menu.append(&PredefinedMenuItem::separator()).ok()?;
+    menu.append(&quit).ok()?;
+
+    let show_id = show.id().clone();
+    let quit_id = quit.id().clone();
+
+    let icon = tray_icon::TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("SKM 共享键鼠")
+        .with_icon(icon)
+        .build()
+        .ok()?;
+
+    Some(TrayHandle {
+        _icon: icon,
+        show_id,
+        quit_id,
+    })
 }
 
 fn open_config_dir() {
@@ -998,4 +1268,32 @@ fn load_cjk_font() -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_lan_ranges_sort_ahead_of_virtual_adapters() {
+        // 192.168 是家用与办公路由器的默认网段，最可能是用户真正在用的那个；
+        // 172.16-31 常被 Docker、WSL 与 VPN 占用，排在最后。
+        assert!(lan_rank("192.168.1.5") < lan_rank("10.0.0.5"));
+        assert!(lan_rank("10.0.0.5") < lan_rank("172.18.0.1"));
+    }
+
+    #[test]
+    fn enumeration_reports_this_machine() {
+        let addrs = list_lan_addresses();
+        for a in &addrs {
+            println!("  {:<16} {}", a.ip, a.interface);
+        }
+
+        // 回环与 DHCP 失败地址都不该出现，它们对连接毫无用处。
+        for a in &addrs {
+            assert!(!a.ip.starts_with("127."), "回环地址不应出现: {}", a.ip);
+            assert!(!a.ip.starts_with("169.254."), "自动分配地址不应出现: {}", a.ip);
+            assert!(!a.interface.is_empty(), "网卡名不应为空");
+        }
+    }
 }

@@ -11,6 +11,8 @@ anyhow = "1.0.104"
 blake3 = "1.8.6"
 clap = { version = "4.5.61", features = ["derive"] }
 eframe = "0.31.1"
+if-addrs = "0.15.0"
+image = { version = "0.25.6", default-features = false, features = ["png"] }
 serde = { version = "1.0.229", features = ["derive"] }
 skm-core = { version = "0.1.0", path = "../skm-core" }
 skm-net = { version = "0.1.0", path = "../skm-net" }
@@ -20,3 +22,7 @@ tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring
 toml = "1.0.7"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tray-icon = "0.24.2"
+
+[build-dependencies]
+winresource = "0.1.31"
