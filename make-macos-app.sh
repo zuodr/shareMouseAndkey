@@ -4,13 +4,17 @@
 # 用法：在 Mac 上的项目根目录执行
 #     bash make-macos-app.sh
 #
-# 为什么必须打包成 .app：
-#   macOS 的权限系统（TCC）用代码签名来标识一个应用。裸二进制没有稳定标识，
-#   每次 cargo build 之后系统都会当成一个全新的程序，之前授予的「辅助功能」
-#   和「输入监控」权限随之失效。打成 .app 并做 ad-hoc 签名后，标识由 bundle
-#   id 决定，重新编译也不会掉权限。
+# 为什么必须打包成 .app，以及为什么不能用默认的 ad-hoc 签名：
+#   macOS 的权限系统（TCC）按「指定要求」(designated requirement) 识别应用。
+#   默认 ad-hoc 签名的指定要求是二进制的 cdhash，每次 cargo build 都会变，
+#   系统把新包当成另一个程序，辅助功能开关看起来是开的，AXIsProcessTrusted
+#   却仍返回 false，于是每次打开都再要一次授权。
+#   这里把指定要求固定为 bundle id，同一应用的重新编译仍能沿用已授权限。
 
 set -euo pipefail
+
+# Cursor 等环境会改写 CARGO_TARGET_DIR，打包脚本必须用项目内的 target。
+unset CARGO_TARGET_DIR || true
 
 APP_NAME="SKM"
 BUNDLE="${APP_NAME}.app"
@@ -105,14 +109,21 @@ cat > "$BUNDLE/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# ---- ad-hoc 签名 ----
+# ---- 签名 ----
 #
-# 用 "-" 表示 ad-hoc 签名：不需要开发者证书，但会写入稳定的代码标识，
-# 权限授予因此可以跨重新编译保留。
-echo "==> ad-hoc 签名"
-codesign --force --deep --identifier "$BUNDLE_ID" --sign - "$BUNDLE" 2>/dev/null || {
-    echo "警告：签名失败，应用仍可运行，但每次重新编译后可能需要重新授权。" >&2
-}
+# 仍用 ad-hoc（不需要 Apple 开发者证书），但显式写入只含 bundle id 的指定要求。
+# 不加这一行时，指定要求是 cdhash，重编即失效。
+echo "==> 签名（稳定指定要求）"
+REQ="=designated => identifier \"$BUNDLE_ID\""
+if ! codesign --force --deep --sign - --identifier "$BUNDLE_ID" -r "$REQ" "$BUNDLE"; then
+    echo "错误：签名失败。" >&2
+    exit 1
+fi
+echo "    指定要求：$(codesign -d -r- "$BUNDLE" 2>&1 | sed -n 's/.*designated => //p')"
+if ! codesign --verify --deep --strict "$BUNDLE"; then
+    echo "错误：签名校验失败。" >&2
+    exit 1
+fi
 
 # ---- 清除隔离属性 ----
 #
@@ -120,18 +131,34 @@ codesign --force --deep --identifier "$BUNDLE_ID" --sign - "$BUNDLE" 2>/dev/null
 # 双击时会弹出「无法验证开发者」。本地构建的产物通常没有，清一次无妨。
 xattr -cr "$BUNDLE" 2>/dev/null || true
 
+install_to_applications() {
+    local dest="/Applications/${BUNDLE}"
+    echo "==> 安装到 $dest"
+    if pgrep -x "$APP_NAME" >/dev/null 2>&1; then
+        echo "    正在退出已运行的 ${APP_NAME}…"
+        pkill -x "$APP_NAME" 2>/dev/null || true
+        sleep 0.6
+    fi
+    rm -rf "$dest"
+    cp -R "$BUNDLE" "$dest"
+    xattr -cr "$dest" 2>/dev/null || true
+    echo "    已更新 $dest"
+}
+
+if [[ -d "/Applications/${BUNDLE}" ]]; then
+    install_to_applications
+else
+    echo
+    echo "尚未安装到「应用程序」。需要的话执行："
+    echo "  rm -rf /Applications/${BUNDLE} && cp -R $(pwd)/${BUNDLE} /Applications/"
+fi
+
 echo
 echo "完成：$(pwd)/$BUNDLE"
 echo
 echo "接下来："
-echo "  1. 双击 $BUNDLE 启动"
-echo "  2. 若弹出授权，点「打开系统设置」，在「辅助功能」里打开 ${APP_NAME}"
-echo "  3. 授权后 Cmd+Q 完全退出 ${APP_NAME} 再重新打开"
+echo "  1. 若「辅助功能」列表里已有旧的 SKM，先删掉再把新的 SKM.app 拖进去"
+echo "  2. 打开 ${APP_NAME}，点「打开系统设置授权」，打开 SKM 的开关"
+echo "  3. 回到窗口点「我已打开开关，重启」——不要只点 Dock 图标，那不会换新进程"
 echo
-echo "提示：授权对象现在是 ${APP_NAME} 本身，不再是终端。"
-echo "     若之前授权过「终端」，可以从列表中移除。"
-echo
-echo "想放进「应用程序」文件夹："
-echo "  rm -rf /Applications/${BUNDLE}"
-echo "  mv ${BUNDLE} /Applications/"
-echo "若图标仍是空白：在终端执行  killall Finder && killall Dock"
+echo "提示：授权对象是 ${APP_NAME} 本身，不是终端。"

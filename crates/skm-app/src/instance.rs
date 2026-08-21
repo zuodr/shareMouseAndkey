@@ -89,6 +89,46 @@ pub fn show_window(hwnd_bits: isize) {
     let _ = hwnd_bits;
 }
 
+/// Quit this process and start a fresh copy of the same .app.
+///
+/// Accessibility grants often do not attach to a process that started before the
+/// user flipped the switch. Clicking the Dock icon reactivates that old process,
+/// so the permission check keeps failing until we actually exec a new one.
+pub fn relaunch_self() -> ! {
+    #[cfg(target_os = "macos")]
+    {
+        macos_relaunch();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let exe = std::env::current_exe().unwrap_or_default();
+        if !exe.as_os_str().is_empty() {
+            let _ = std::process::Command::new(&exe).args(std::env::args_os().skip(1)).spawn();
+        }
+        std::process::exit(0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_relaunch() -> ! {
+    let sock = crate::config::config_dir().join("gui.lock.sock");
+    let _ = std::fs::remove_file(&sock);
+
+    let app = std::env::current_exe().ok().and_then(|exe| {
+        exe.ancestors()
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
+            .map(|p| p.to_path_buf())
+    });
+
+    if let Some(app) = app {
+        let path = app.to_string_lossy().replace('\'', "'\\''");
+        let _ = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("sleep 0.7; /usr/bin/open -n '{path}'")])
+            .spawn();
+    }
+    std::process::exit(0);
+}
+
 pub fn close_window(hwnd_bits: isize) {
     #[cfg(windows)]
     win::close_hwnd(hwnd_bits);

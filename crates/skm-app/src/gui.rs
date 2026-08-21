@@ -149,9 +149,8 @@ impl SkmGui {
             return;
         }
         if !skm_platform::has_input_permission() {
-            skm_platform::request_input_permission();
             self.error = Some(
-                "还没有「辅助功能」权限。点「打开系统设置授权」，打开 SKM 的开关，然后 Cmd+Q 退出再打开。".into(),
+                "还没有「辅助功能」权限。点「打开系统设置授权」，打开 SKM 的开关，然后点「我已打开开关，重启」。只点 Dock 图标不会换新进程，权限不会生效。".into(),
             );
             return;
         }
@@ -418,15 +417,19 @@ impl eframe::App for SkmGui {
                         ui,
                         WARN,
                         WARN_DIM,
-                        "macOS 还没有「辅助功能」权限。点下面按钮打开系统设置，打开 SKM 的开关。",
+                        "macOS 还没有「辅助功能」权限。打开 SKM 的开关后，必须点「我已打开开关，重启」；只关窗口或点 Dock 图标，旧进程还在，系统会继续要授权。",
                     );
                     ui.add_space(8.0);
-                    if outline_button(ui, "打开系统设置授权", true, ui.available_width())
-                        .clicked()
-                    {
-                        skm_platform::request_input_permission();
-                        skm_platform::open_input_permission_settings();
-                    }
+                    ui.horizontal(|ui| {
+                        let w = (ui.available_width() - ui.spacing().item_spacing.x).max(0.0) / 2.0;
+                        if outline_button(ui, "打开系统设置授权", true, w).clicked() {
+                            skm_platform::request_input_permission();
+                            skm_platform::open_input_permission_settings();
+                        }
+                        if outline_button(ui, "我已打开开关，重启", true, w).clicked() {
+                            crate::instance::relaunch_self();
+                        }
+                    });
                 }
 
                 ui.add_space(14.0);
@@ -470,10 +473,10 @@ impl eframe::App for SkmGui {
                     ui.label(
                         egui::RichText::new(
                             "1. 把本项目拷到 Mac，在终端执行：bash make-macos-app.sh\n\
-                             2. 把生成的 SKM.app 拖到「应用程序」\n\
-                             3. 双击 SKM。若弹出授权，点「打开系统设置」，只打开「辅助功能」里 SKM 的开关\n\
-                             4. 用 Cmd+Q 退出，再重新打开。角色选「客户端」，填 Windows 的 IP，点「开始共享」\n\
-                             5. Windows 先点开始，Mac 再点开始。已配对过就不用再勾选配对。",
+                             2. 脚本会把 SKM.app 装进「应用程序」；若辅助功能列表里已有旧 SKM，先删掉再拖入新的\n\
+                             3. 双击 SKM。点「打开系统设置授权」，只打开「辅助功能」里 SKM 的开关\n\
+                             4. 回到窗口点「我已打开开关，重启」（不要只点 Dock 图标）\n\
+                             5. 角色选「客户端」，填 Windows 的 IP，点「开始共享」。Windows 先点开始",
                         )
                         .size(13.0)
                         .color(TEXT),

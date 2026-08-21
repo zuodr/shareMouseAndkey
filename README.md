@@ -23,12 +23,11 @@ macOS 需先装 Xcode 命令行工具：`xcode-select --install`
 
 ## macOS 权限
 
-首次运行前需在「系统设置 → 隐私与安全性」中授权，**两项都要**，改完需重启程序：
+打包成 `SKM.app` 后，授权对象是 **SKM** 本身，不是终端。只开「辅助功能」即可。
 
-- 辅助功能（Accessibility）
-- 输入监控（Input Monitoring）
+打开开关后必须在窗口里点「我已打开开关，重启」。只点 Dock 图标会唤起旧进程，权限不会生效。
 
-从终端启动时，授权对象是终端本身。未授权时窗口会提示，不会静默失效。
+若反复提示授权：把「辅助功能」列表里旧的 SKM 删掉，重新拖入现在这份 `SKM.app`。每次重编后请用 `bash make-macos-app.sh` 打包，不要直接双击 `target/release/skm-app`。
 
 ## 已知边界
 
