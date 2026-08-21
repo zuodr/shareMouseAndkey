@@ -1,15 +1,17 @@
-//! Command-line entry point for the shared keyboard and mouse.
-//!
-//! One binary serves both roles. The *server* owns the physical keyboard and mouse and
-//! forwards them; a *client* receives input and applies it locally. Both ends
-//! synchronise the clipboard in either direction.
+//! Shared keyboard and mouse. Double-click for the window; subcommands stay on the CLI.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod client;
-mod config;
-mod pairing;
-mod session;
 mod clipboard_sync;
+mod config;
+mod gui;
+mod logbuf;
+mod pairing;
 mod server;
+mod session;
+mod settings;
+mod stop;
 mod transfer;
 
 use clap::{Parser, Subcommand};
@@ -21,14 +23,19 @@ use std::net::SocketAddr;
 const DEFAULT_PORT: u16 = 24810;
 
 #[derive(Parser)]
-#[command(name = "skm", version, about = "Share one keyboard and mouse across machines")]
+#[command(
+    name = "skm",
+    version,
+    about = "Share one keyboard and mouse across machines",
+    after_help = "不带子命令时打开图形界面。"
+)]
 struct Cli {
     /// Increase log detail; repeat for more.
     #[arg(short, long, action = clap::ArgAction::Count, global = true)]
     verbose: u8,
 
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -120,18 +127,21 @@ struct ClientArgs {
 }
 
 fn main() -> anyhow::Result<()> {
+    if std::env::args_os().len() > 1 {
+        #[cfg(windows)]
+        attach_parent_console();
+    }
+
     let cli = Cli::parse();
     init_logging(cli.verbose);
 
-    // These inspect stored state only, so they run before any permission check and
-    // without starting a runtime.
-    match &cli.command {
-        Command::Peers => return list_peers(),
-        Command::Unpair { name } => return unpair(name),
-        _ => {}
+    match cli.command {
+        None => return gui::run(),
+        Some(Command::Peers) => return list_peers(),
+        Some(Command::Unpair { name }) => return unpair(&name),
+        Some(Command::Server(_) | Command::Client(_)) => {}
     }
 
-    // Fail early and clearly rather than appearing to work but never seeing a keystroke.
     if !skm_platform::has_input_permission() {
         anyhow::bail!(
             "input permission has not been granted.\n\
@@ -145,10 +155,9 @@ fn main() -> anyhow::Result<()> {
         .build()?;
 
     match cli.command {
-        Command::Server(args) => runtime.block_on(server::run(args)),
-        Command::Client(args) => runtime.block_on(client::run(args)),
-        // Handled above, before the runtime was built.
-        Command::Peers | Command::Unpair { .. } => unreachable!(),
+        Some(Command::Server(args)) => runtime.block_on(server::run(args)),
+        Some(Command::Client(args)) => runtime.block_on(client::run(args)),
+        None | Some(Command::Peers | Command::Unpair { .. }) => unreachable!(),
     }
 }
 
@@ -158,14 +167,12 @@ fn list_peers() -> anyhow::Result<()> {
 
     let names: Vec<&str> = store.names().collect();
     if names.is_empty() {
-        println!("尚未与任何机器配对。首次连接时两端都加 --pair。");
+        println!("尚未与任何机器配对。首次连接时两端勾选「允许新设备配对」。");
         return Ok(());
     }
 
     println!("已配对的机器（{}）：", dir.display());
     for name in names {
-        // Showing the fingerprint lets the user compare it against the other machine
-        // when diagnosing a refused connection.
         let fingerprint = store
             .get(name)
             .map(|f| f.to_display_groups())
@@ -196,10 +203,11 @@ fn init_logging(verbosity: u8) {
     };
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| level.into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| level.into()),
         )
+        .with_writer(logbuf::LogWriter)
         .with_target(false)
+        .with_ansi(false)
         .init();
 }
 
@@ -209,6 +217,22 @@ pub fn resolve_address(input: &str) -> anyhow::Result<String> {
         Ok(input.to_string())
     } else {
         Ok(format!("{input}:{DEFAULT_PORT}"))
+    }
+}
+
+#[cfg(windows)]
+mod winconsole {
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+}
+
+#[cfg(windows)]
+fn attach_parent_console() {
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    unsafe {
+        winconsole::AttachConsole(ATTACH_PARENT_PROCESS);
     }
 }
 

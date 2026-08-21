@@ -26,6 +26,14 @@ const CLIPBOARD_POLL: std::time::Duration = std::time::Duration::from_millis(250
 const RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub async fn run(args: ClientArgs) -> anyhow::Result<()> {
+    let (_keep_alive, stop) = crate::stop::channel();
+    run_with_stop(args, stop).await
+}
+
+pub async fn run_with_stop(
+    args: ClientArgs,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<()> {
     let screen = ScreenId::new(&args.name);
     let target = resolve_address(&args.connect)?;
     let download_dir = args
@@ -39,13 +47,37 @@ pub async fn run(args: ClientArgs) -> anyhow::Result<()> {
     tracing::info!(fingerprint = %tls.fingerprint(), "this machine's identity");
 
     loop {
-        match connect_and_serve(&screen, &target, &download_dir, &tls, &dir, args.pair).await {
-            Ok(()) => tracing::info!("server closed the connection"),
-            Err(e) => tracing::warn!(error = %e, "connection ended"),
+        let child_stop = stop.clone();
+        tokio::select! {
+            _ = crate::stop::until_set(&mut stop) => {
+                crate::logbuf::note("已暂停");
+                break;
+            }
+            result = connect_and_serve(
+                &screen,
+                &target,
+                &download_dir,
+                &tls,
+                &dir,
+                args.pair,
+                child_stop,
+            ) => {
+                match result {
+                    Ok(()) => tracing::info!("server closed the connection"),
+                    Err(e) => tracing::warn!(error = %e, "connection ended"),
+                }
+                tokio::select! {
+                    _ = crate::stop::until_set(&mut stop) => {
+                        crate::logbuf::note("已暂停");
+                        return Ok(());
+                    }
+                    _ = tokio::time::sleep(RECONNECT_DELAY) => {}
+                }
+                tracing::info!(delay = ?RECONNECT_DELAY, "reconnecting");
+            }
         }
-        tracing::info!(delay = ?RECONNECT_DELAY, "reconnecting");
-        tokio::time::sleep(RECONNECT_DELAY).await;
     }
+    Ok(())
 }
 
 async fn connect_and_serve(
@@ -55,6 +87,7 @@ async fn connect_and_serve(
     tls: &Arc<TlsIdentity>,
     config_dir: &std::path::Path,
     pair_mode: bool,
+    mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let geometry = skm_platform::screen_geometry().context("reading screen geometry")?;
     let mut store = PeerStore::load(config_dir).context("loading paired machines")?;
@@ -142,6 +175,10 @@ async fn connect_and_serve(
                 modifier_swap = welcome.modifier_swap,
                 "connected"
             );
+            crate::logbuf::note(&format!(
+                "已连上主机「{}」",
+                welcome.server_screen
+            ));
         }
         Message::Refuse(Refusal::ProtocolMismatch { expected, got }) => {
             anyhow::bail!(
@@ -171,6 +208,8 @@ async fn connect_and_serve(
     let result = loop {
         tokio::select! {
             biased;
+
+            _ = crate::stop::until_set(&mut stop) => break Ok(()),
 
             _ = std::future::ready(()), if session.has_outgoing() => {
                 for msg in session.pump_outgoing().await? {
@@ -219,6 +258,7 @@ async fn apply(
             }
         }
         Message::Enter { x, y, .. } => {
+            let _ = injector.release_all();
             injector.warp_cursor(x, y)?;
             tracing::debug!(x, y, "pointer entered this screen");
         }

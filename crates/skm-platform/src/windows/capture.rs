@@ -23,7 +23,7 @@
 //! there and subsequent physical movement produces a delta of zero - the remote pointer
 //! would refuse to travel any further in that direction.
 
-use super::keymap::scancode_to_hid;
+use super::keymap::{scancode_to_hid, vk_to_hid};
 use crate::{CaptureEvent, Error, InputCapture, Result};
 use skm_core::event::{InputEvent, MouseButton};
 use skm_core::keycode::Modifiers;
@@ -38,7 +38,12 @@ use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT,
     RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CAPITAL, VK_NUMLOCK};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, VIRTUAL_KEY, VK_CAPITAL,
+    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_NUMLOCK, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
+    VK_RWIN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     PostThreadMessageW, RegisterClassExW, SetCursorPos, SetWindowsHookExW, TranslateMessage,
@@ -58,6 +63,8 @@ struct HookContext {
     sender: mpsc::UnboundedSender<CaptureEvent>,
     intercepting: Arc<AtomicBool>,
     skip_next_move: Arc<AtomicBool>,
+    /// Set when intercepting starts so the hook drops latched Ctrl/Alt/Win bits.
+    clear_mods: Arc<AtomicBool>,
     /// Where the pointer is parked while intercepting.
     centre: (i32, i32),
     /// Top-left of the virtual desktop; subtracted so the switch engine always
@@ -76,6 +83,8 @@ pub struct WindowsCapture {
     /// edge the pointer just left, not from the park point, and would otherwise
     /// fling the remote cursor.
     skip_next_move: Arc<AtomicBool>,
+    /// Ask the hook thread to forget held modifiers after we fake their key-ups.
+    clear_mods: Arc<AtomicBool>,
     /// Thread id of the hook thread, needed to post it a quit message.
     thread_id: Arc<AtomicU32>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -91,6 +100,7 @@ impl WindowsCapture {
         Ok(Self {
             intercepting: Arc::new(AtomicBool::new(false)),
             skip_next_move: Arc::new(AtomicBool::new(false)),
+            clear_mods: Arc::new(AtomicBool::new(false)),
             thread_id: Arc::new(AtomicU32::new(0)),
             thread: None,
             centre: (ox + geometry.width / 2, oy + geometry.height / 2),
@@ -110,6 +120,7 @@ impl InputCapture for WindowsCapture {
         let (tx, rx) = mpsc::unbounded_channel();
         let intercepting = Arc::clone(&self.intercepting);
         let skip_next_move = Arc::clone(&self.skip_next_move);
+        let clear_mods = Arc::clone(&self.clear_mods);
         let thread_id = Arc::clone(&self.thread_id);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
 
@@ -120,6 +131,7 @@ impl InputCapture for WindowsCapture {
                     tx,
                     intercepting,
                     skip_next_move,
+                    clear_mods,
                     centre,
                     origin,
                     thread_id,
@@ -164,6 +176,10 @@ impl InputCapture for WindowsCapture {
         }
         if intercept {
             self.skip_next_move.store(true, Ordering::Release);
+            self.clear_mods.store(true, Ordering::Release);
+            // Windows still believes any modifier held before the switch is down.
+            // Fake key-ups so local shortcuts (Win, Ctrl+C, Alt+Tab) stop firing.
+            release_held_modifiers();
             // Only park when the hook is live; unit tests construct a capture without
             // installing hooks and must not yank the real cursor.
             if self.thread.is_some() {
@@ -194,6 +210,7 @@ fn hook_thread(
     sender: mpsc::UnboundedSender<CaptureEvent>,
     intercepting: Arc<AtomicBool>,
     skip_next_move: Arc<AtomicBool>,
+    clear_mods: Arc<AtomicBool>,
     centre: (i32, i32),
     origin: (i32, i32),
     thread_id: Arc<AtomicU32>,
@@ -208,6 +225,7 @@ fn hook_thread(
             sender,
             intercepting,
             skip_next_move,
+            clear_mods,
             centre,
             origin,
             mods: current_lock_modifiers(),
@@ -404,6 +422,84 @@ fn current_lock_modifiers() -> Modifiers {
     m
 }
 
+fn key_is_down(vk: VIRTUAL_KEY) -> bool {
+    // High bit set means the key is currently down.
+    unsafe { GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000 != 0 }
+}
+
+fn scancode_keyup(scan: u16, extended: bool) -> INPUT {
+    let mut flags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: scan,
+                dwFlags: KEYBD_EVENT_FLAGS(flags.0),
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn scancode_keydown(scan: u16, extended: bool) -> INPUT {
+    let mut flags = KEYEVENTF_SCANCODE;
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: scan,
+                dwFlags: KEYBD_EVENT_FLAGS(flags.0),
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+/// Lift Ctrl/Alt/Shift/Win on the host when the pointer leaves, so leftover
+/// modifiers cannot fire Windows shortcuts. A dummy Ctrl tap is sent around a
+/// Win key-up so releasing Win does not open the Start menu.
+fn release_held_modifiers() {
+    let win_down = key_is_down(VK_LWIN) || key_is_down(VK_RWIN);
+    let mut inputs: Vec<INPUT> = Vec::new();
+    if win_down {
+        inputs.push(scancode_keydown(0x1D, false));
+    }
+    let held = [
+        (key_is_down(VK_LCONTROL), 0x1Du16, false),
+        (key_is_down(VK_RCONTROL), 0x1D, true),
+        (key_is_down(VK_LSHIFT), 0x2A, false),
+        (key_is_down(VK_RSHIFT), 0x36, false),
+        (key_is_down(VK_LMENU), 0x38, false),
+        (key_is_down(VK_RMENU), 0x38, true),
+        (key_is_down(VK_LWIN), 0x5B, true),
+        (key_is_down(VK_RWIN), 0x5C, true),
+    ];
+    for (down, scan, ext) in held {
+        if down {
+            inputs.push(scancode_keyup(scan, ext));
+        }
+    }
+    if win_down {
+        inputs.push(scancode_keyup(0x1D, false));
+    }
+    if inputs.is_empty() {
+        return;
+    }
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
 /// Suppresses the event, preventing it from reaching the local machine.
 const SUPPRESS: LRESULT = LRESULT(1);
 
@@ -531,16 +627,23 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             return false;
         }
 
+        if ctx.clear_mods.swap(false, Ordering::AcqRel) {
+            ctx.mods = current_lock_modifiers();
+        }
+
         let msg = wparam.0 as u32;
         let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
         if !pressed && !matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
             return false;
         }
 
+        let intercepting = ctx.intercepting.load(Ordering::Acquire);
         let extended = info.flags.0 & LLKHF_EXTENDED.0 != 0;
-        let Some(key) = scancode_to_hid(info.scanCode as u16, extended) else {
-            // Unknown key: pass it through to the local machine rather than eating it.
-            return false;
+        let key = scancode_to_hid(info.scanCode as u16, extended).or_else(|| vk_to_hid(info.vkCode));
+        let Some(key) = key else {
+            // Unknown keys (IME, Fn, odd Win reports) must not reach Windows while
+            // the pointer is on another machine.
+            return intercepting;
         };
 
         // Track modifier state so every key event carries a complete picture, letting a
@@ -556,7 +659,6 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             }
         }
 
-        let intercepting = ctx.intercepting.load(Ordering::Acquire);
         let _ = ctx.sender.send(CaptureEvent::Input(InputEvent::Key {
             code: key,
             pressed,

@@ -10,7 +10,8 @@ publish.workspace = true
 anyhow = "1.0.104"
 blake3 = "1.8.6"
 clap = { version = "4.5.61", features = ["derive"] }
-serde = "1.0.229"
+eframe = "0.31.1"
+serde = { version = "1.0.229", features = ["derive"] }
 skm-core = { version = "0.1.0", path = "../skm-core" }
 skm-net = { version = "0.1.0", path = "../skm-net" }
 skm-platform = { version = "0.1.0", path = "../skm-platform" }

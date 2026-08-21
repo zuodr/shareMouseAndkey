@@ -2,7 +2,22 @@
 
 use anyhow::{bail, Result};
 use skm_net::{Fingerprint, PairingCode};
+use std::sync::Mutex;
 use tokio_rustls::rustls::pki_types::CertificateDer;
+
+/// A pairing request waiting for a yes/no in the GUI.
+pub struct PairAsk {
+    pub label: String,
+    pub code: String,
+    pub reply: tokio::sync::oneshot::Sender<bool>,
+}
+
+static GUI_TX: Mutex<Option<std::sync::mpsc::Sender<PairAsk>>> = Mutex::new(None);
+
+/// Route pairing confirmation to the desktop window instead of stdin.
+pub fn install_gui_prompt(tx: std::sync::mpsc::Sender<PairAsk>) {
+    *GUI_TX.lock().expect("pairing prompt lock") = Some(tx);
+}
 
 /// What to do with a peer that just completed a TLS handshake.
 #[derive(Debug, PartialEq, Eq)]
@@ -52,15 +67,32 @@ pub fn peer_fingerprint(certs: Option<&[CertificateDer<'static>]>) -> Result<Fin
 
 /// Shows the pairing code and waits for the user to confirm it matches the other screen.
 ///
-/// Reading from stdin happens on a blocking thread so the async runtime keeps servicing
-/// existing connections while the prompt is open.
+/// In the GUI this is a modal on the window. On the CLI it reads stdin on a blocking
+/// thread so the async runtime keeps servicing existing connections.
 pub async fn confirm(
     local: &Fingerprint,
     peer: &Fingerprint,
     peer_label: &str,
 ) -> Result<bool> {
-    let code = PairingCode::derive(local, peer);
+    let code = PairingCode::derive(local, peer).to_string();
     let label = peer_label.to_string();
+
+    let gui = GUI_TX.lock().expect("pairing prompt lock").clone();
+    if let Some(tx) = gui {
+        let (reply, wait) = tokio::sync::oneshot::channel();
+        if tx
+            .send(PairAsk {
+                label: label.clone(),
+                code: code.clone(),
+                reply,
+            })
+            .is_err()
+        {
+            return Ok(false);
+        }
+        crate::logbuf::note(&format!("等待确认与「{label}」的配对码 {code}"));
+        return Ok(wait.await.unwrap_or(false));
+    }
 
     tokio::task::spawn_blocking(move || {
         use std::io::{BufRead, Write};
@@ -88,8 +120,7 @@ pub async fn confirm(
 /// Message shown when an unknown machine is turned away.
 pub fn unknown_peer_help(name: &str) -> String {
     format!(
-        "machine '{name}' has not been paired with this one.\n\
-         Start both sides once with --pair to establish trust."
+        "尚未与「{name}」配对。请在两端勾选「允许新设备配对」（命令行则加 --pair）后再连。"
     )
 }
 

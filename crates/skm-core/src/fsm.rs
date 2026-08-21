@@ -143,6 +143,17 @@ impl SwitchEngine {
         self.cursor
     }
 
+    /// Accumulated push past the current edge. Exposed so the server can log why a
+    /// crossing has not happened yet.
+    pub fn overshoot(&self) -> i32 {
+        self.overshoot
+    }
+
+    pub fn local_size(&self) -> (i32, i32) {
+        let g = self.geometry_of(&self.local);
+        (g.width, g.height)
+    }
+
     /// Pins the pointer to the active screen (the Scroll Lock behaviour users expect
     /// from KVM software). While locked, edges do not switch.
     pub fn set_locked(&mut self, locked: bool) {
@@ -381,13 +392,16 @@ fn detect_edge(geom: &ScreenGeometry, x: i32, y: i32) -> Option<Edge> {
 /// local cursor is clamped by the OS and never leaves the screen, so resting exactly on
 /// the border is the only observable signal that it has run out of room.
 fn edge_at(geom: &ScreenGeometry, x: i32, y: i32) -> Option<Edge> {
-    if x <= 0 {
+    // A few pixels of slop: some mice and DPI configurations never report the
+    // outermost column, so requiring `width - 1` exactly made crossing impossible.
+    const ZONE: i32 = 4;
+    if x <= ZONE - 1 {
         Some(Edge::Left)
-    } else if x >= geom.width - 1 {
+    } else if x >= geom.width - ZONE {
         Some(Edge::Right)
-    } else if y <= 0 {
+    } else if y <= ZONE - 1 {
         Some(Edge::Top)
-    } else if y >= geom.height - 1 {
+    } else if y >= geom.height - ZONE {
         Some(Edge::Bottom)
     } else {
         None

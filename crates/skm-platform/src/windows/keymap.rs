@@ -9,7 +9,7 @@
 //! `extended` flag; several scan codes mean different keys depending on it - `0x1C` is
 //! Enter, but extended `0x1C` is the keypad's Enter.
 
-use skm_core::keycode::KeyCode;
+use skm_core::keycode::{key, KeyCode};
 
 /// Maps a Windows scan code to its HID usage, or `None` for keys with no HID equivalent.
 pub fn scancode_to_hid(scancode: u16, extended: bool) -> Option<KeyCode> {
@@ -108,6 +108,12 @@ pub fn scancode_to_hid(scancode: u16, extended: bool) -> Option<KeyCode> {
             0x56 => 0x64, // Non-US backslash
             0x57 => 0x44, // F11
             0x58 => 0x45, // F12
+            // Some drivers report Win without LLKHF_EXTENDED. If we drop those, the
+            // key reaches Windows while the pointer is on another machine and opens
+            // the Start menu; typing then goes to Start until Win is pressed again.
+            0x5B => 0xE3, // Left Windows (non-extended report)
+            0x5C => 0xE7, // Right Windows (non-extended report)
+            0x5D => 0x65, // Application / Menu
             _ => return None,
         }
     };
@@ -211,6 +217,23 @@ pub fn hid_to_scancode(code: KeyCode) -> Option<(u16, bool)> {
     Some(pair)
 }
 
+/// Fallback when the scan code is missing or unmapped. Uses the virtual-key code
+/// from `KBDLLHOOKSTRUCT`, which is reliable for the Windows / Ctrl / Alt keys.
+pub fn vk_to_hid(vk: u32) -> Option<KeyCode> {
+    match vk {
+        0xA2 => Some(key::LEFT_CTRL),   // VK_LCONTROL
+        0xA3 => Some(key::RIGHT_CTRL),  // VK_RCONTROL
+        0xA0 => Some(key::LEFT_SHIFT),  // VK_LSHIFT
+        0xA1 => Some(key::RIGHT_SHIFT), // VK_RSHIFT
+        0xA4 => Some(key::LEFT_ALT),    // VK_LMENU
+        0xA5 => Some(key::RIGHT_ALT),   // VK_RMENU
+        0x5B => Some(key::LEFT_META),   // VK_LWIN
+        0x5C => Some(key::RIGHT_META),  // VK_RWIN
+        0x5D => Some(KeyCode::new(0x65)), // VK_APPS
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,5 +302,15 @@ mod tests {
     fn unknown_codes_are_reported_rather_than_guessed() {
         assert_eq!(scancode_to_hid(0xFF, false), None);
         assert_eq!(hid_to_scancode(KeyCode::new(0xFFF)), None);
+    }
+
+    #[test]
+    fn windows_key_maps_with_or_without_the_extended_flag() {
+        assert_eq!(scancode_to_hid(0x5B, true), Some(key::LEFT_META));
+        assert_eq!(scancode_to_hid(0x5B, false), Some(key::LEFT_META));
+        assert_eq!(scancode_to_hid(0x5C, true), Some(key::RIGHT_META));
+        assert_eq!(scancode_to_hid(0x5C, false), Some(key::RIGHT_META));
+        assert_eq!(vk_to_hid(0x5B), Some(key::LEFT_META));
+        assert_eq!(vk_to_hid(0xA2), Some(key::LEFT_CTRL));
     }
 }

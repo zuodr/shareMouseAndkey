@@ -3,12 +3,13 @@
 use super::keymap::hid_to_keycode;
 use crate::{Error, InputInjector, Result};
 use core_graphics::event::{
-    CGEvent, CGEventTapLocation, CGEventType, CGMouseButton, EventField, ScrollEventUnit,
+    CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
+    ScrollEventUnit,
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 use skm_core::event::{InputEvent, MouseButton, WHEEL_DELTA};
-use skm_core::keycode::KeyCode;
+use skm_core::keycode::{KeyCode, Modifiers};
 use skm_core::screen::ScreenGeometry;
 use std::collections::HashSet;
 
@@ -142,7 +143,7 @@ impl MacInjector {
         Ok(())
     }
 
-    fn post_key(&self, code: KeyCode, pressed: bool) -> Result<()> {
+    fn post_key(&self, code: KeyCode, pressed: bool, mods: Modifiers) -> Result<()> {
         let Some(vk) = hid_to_keycode(code) else {
             tracing::debug!(usage = code.raw(), "no macOS key code for HID usage, dropping");
             return Ok(());
@@ -150,9 +151,30 @@ impl MacInjector {
         let source = Self::source()?;
         let event = CGEvent::new_keyboard_event(source, vk, pressed)
             .map_err(|_| Error::Api("could not build a keyboard event".into()))?;
+        event.set_flags(flags_from_mods(mods));
         event.post(CGEventTapLocation::HID);
         Ok(())
     }
+}
+
+fn flags_from_mods(mods: Modifiers) -> CGEventFlags {
+    let mut flags = CGEventFlags::CGEventFlagNull;
+    if mods.intersects(Modifiers::ANY_SHIFT) {
+        flags |= CGEventFlags::CGEventFlagShift;
+    }
+    if mods.intersects(Modifiers::ANY_CTRL) {
+        flags |= CGEventFlags::CGEventFlagControl;
+    }
+    if mods.intersects(Modifiers::ANY_ALT) {
+        flags |= CGEventFlags::CGEventFlagAlternate;
+    }
+    if mods.intersects(Modifiers::ANY_META) {
+        flags |= CGEventFlags::CGEventFlagCommand;
+    }
+    if mods.contains(Modifiers::CAPS_LOCK) {
+        flags |= CGEventFlags::CGEventFlagAlphaShift;
+    }
+    flags
 }
 
 impl InputInjector for MacInjector {
@@ -187,9 +209,9 @@ impl InputInjector for MacInjector {
                 code,
                 pressed,
                 repeat,
-                ..
+                mods,
             } => {
-                self.post_key(code, pressed)?;
+                self.post_key(code, pressed, mods)?;
                 if pressed {
                     self.held_keys.insert(code);
                 } else if !repeat {
@@ -210,7 +232,7 @@ impl InputInjector for MacInjector {
         for code in keys {
             // Best effort during teardown: a failure here must not stop the remaining
             // keys from being released.
-            if let Err(e) = self.post_key(code, false) {
+            if let Err(e) = self.post_key(code, false, Modifiers::empty()) {
                 tracing::warn!(error = %e, "could not release a held key");
             }
         }

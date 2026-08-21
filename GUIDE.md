@@ -2,110 +2,135 @@
 
 Windows 与 macOS 共享一套键鼠，指针推到屏幕边缘即穿梭，剪贴板与文件双向同步。
 
+日常使用：**双击打开窗口，点「开始共享」**。不必再敲命令行。
+
 ---
 
 ## 0. 角色划分
 
 | 角色 | 说明 | 本文示例 |
 |---|---|---|
-| **server** | 键盘鼠标物理连接的那台，输入从这里发出 | Windows，屏幕名 `win` |
-| **client** | 接收输入的那台 | macOS，屏幕名 `mac` |
+| **主机** | 键盘鼠标物理连接的那台，输入从这里发出 | Windows，屏幕名 `win` |
+| **客户端** | 接收输入的那台 | macOS，屏幕名 `mac` |
 
-剪贴板同步是双向对等的，与角色无关。
+剪贴板同步是双向对等的，与角色无关。默认：Mac 在 Windows **右边**。
 
 ---
 
-## 1. Windows 端准备
+## 1. Windows（主机）
 
-### 环境
-已装好，无需重复：Rust 1.97、MSVC Build Tools 14.44、Windows SDK。
-
-### 编译
+### 编译（只需一次，或代码更新后）
 ```powershell
 cd f:\projectData\shareMouseAndkey
 cargo build --release
 ```
 产物：`target\release\skm-app.exe`
 
-### 查本机 IP
-```powershell
-ipconfig
-```
-找「以太网适配器」或「无线局域网适配器」下的 IPv4 地址，Mac 要用它连接。
-本机当前为 **192.168.110.94**。
+也可直接用项目根目录的 `SKM.exe`（本次已生成的图形界面版本）。
+
+### 启动
+1. **先关掉**正在运行的旧 `skm-app`（否则仍是命令行版）。
+2. 双击 `SKM.exe`，或双击 `target\release\skm-app-gui.exe`。
+3. 确认角色是 **主机**，本机名称 `win`，对面名称 `mac`，对面位置 **在右边**。
+4. 窗口会显示本机局域网 IP，点「复制」发给 Mac。
+5. 点 **开始共享**。
+
+已配对过的话，不要勾选「允许新设备配对」。首次或重新配对时两端都勾选。
+
+可勾选「下次打开后自动开始」，之后双击即可。
 
 ---
 
-## 2. macOS 端准备
+## 2. macOS（客户端）怎么用
 
-### 传输源码
-Windows 桌面上的 `skm-src.tar.gz` 传到 Mac，然后：
-```bash
-tar -xzf skm-src.tar.gz && cd shareMouseAndkey
-```
+Mac 上也是窗口程序，**不要**再敲 `client --connect`。
 
-### 安装工具链
-```bash
-xcode-select --install                                          # Xcode 命令行工具
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh  # Rust
-source "$HOME/.cargo/env"
-```
+### 第一次（装好就能用）
 
-### 编译
+1. 把整个项目文件夹拷到 Mac（或把 Windows 上打的 `skm-src.tar.gz` 解压）。
+2. 打开「终端」，进入项目目录后编译：
 ```bash
+cd ~/path/to/shareMouseAndkey
 cargo build --release
 ```
-产物：`target/release/skm-app`
+3. **授权（不做这一步，鼠标键盘到不了 Mac）**
+   - 打开 **系统设置 → 隐私与安全性**
+   - **辅助功能** 里加上「终端」（用 iTerm 就加 iTerm）
+   - **输入监控** 里同样加上
+   - 然后 **Cmd+Q 彻底退出终端**，再重新打开（只关窗口不算）
+4. 启动窗口（不要加参数）：
+```bash
+./target/release/skm-app
+```
+5. 角色选 **客户端**，本机名称 `mac`
+6. **主机 IP** 填 Windows 窗口里显示的地址（Windows 上点「复制」）
+7. 点 **开始共享**
 
-### 授权（必做，否则无法运行）
+Windows 那边要先点开始。已经配对过就不用再勾「允许新设备配对」。
 
-> **授权对象是「终端」，不是 skm-app。**
-> 命令行程序继承终端进程的权限，把 skm-app 加进列表不起作用。
+### 以后每天
 
-**系统设置 → 隐私与安全性**，以下两项都要添加 `终端`（或 iTerm）：
+Windows 打开 `SKM.exe` → 开始共享。  
+Mac 终端里再运行一次 `./target/release/skm-app` → 开始共享。  
+把鼠标推到 Windows **右边缘**顶住约半秒，指针就到 Mac。
 
-- **辅助功能**（Accessibility）
-- **输入监控**（Input Monitoring）
+### 在 Mac 上怎么打字、用快捷键
 
-改完 **Cmd+Q 完全退出终端**再重新打开，权限才生效（关窗口不算）。
+键盘还是 Windows 上那一套，指针在 Mac 上时：
 
-未授权时程序会带提示直接退出，不会静默失效。
+| 你想在 Mac 上做的 | 在 Windows 键盘上按 |
+|---|---|
+| 复制 / 粘贴 / 全选 | **Ctrl+C / Ctrl+V / Ctrl+A**（会自动变成 Command） |
+| Command 键本身 | 按 **Ctrl** |
+| 输入法、中文 | 用 Mac 的输入法（指针在 Mac 上时，不要用 Win 键切输入法） |
+
+不要按 Windows 键去「解锁」Mac。若以前必须按 Win 才能打字，这是旧版的 bug，本次已修。
 
 ---
 
 ## 3. 首次配对
 
-**两端都必须前台运行**（需要键盘确认），**Windows 先启动**。
+两端都勾选 **允许新设备配对**，**Windows 先点开始**，再在 Mac 上点开始。
 
-### ① Windows
-```powershell
-cd f:\projectData\shareMouseAndkey
-.\target\release\skm-app.exe server --name win --right mac --pair -v
-```
-出现 `server ready` 表示就绪。
+窗口会弹出配对码（形如 `428-193`）。**两边数字完全一致**再点「确认配对」。
 
-### ② macOS
-```bash
-./target/release/skm-app client --name mac --connect 192.168.110.94 --pair -v
-```
-
-### ③ 核对配对码
-
-1. **Windows 终端**先显示配对码（形如 `428-193`），停在等待输入处
-2. Windows 敲 `y` 回车
-3. **Mac 终端**随后显示配对码
-4. **比对两边数字完全一致** → Mac 敲 `y` 回车
-
-> ⚠️ 两边数字不一致，说明连接被第三方中转，必须敲 `n` 中止。
+> 数字不一致说明连接被第三方中转，必须点「拒绝」。
 > 该码由双方证书共同推导，中间人无法使两端显示相同数值。
 
-成功后两端打印 `paired and remembered`，配对记录落盘，以后无需重复。
+成功后配对记录落盘。以后不必再勾选「允许新设备配对」，打开窗口点开始即可。
+
+名称必须保持 `win` / `mac`，改了就要重新配对。
 
 ---
 
 ## 4. 日常启动
 
-去掉 `--pair` 即可。未配对的机器一律被拒绝。
+1. Windows 双击 `SKM.exe` → 开始共享（或已勾选自动开始）。
+2. Mac 运行 `./target/release/skm-app` → 开始共享。
+3. 把鼠标推到 Windows 右边缘并顶住约半秒，指针跳到 Mac。
+
+关闭窗口即停止共享。
+
+---
+
+## 5. 屏幕方位
+
+窗口里「对面位置」表示对面电脑在你的哪一侧：
+
+| 选项 | Mac 的物理位置 |
+|---|---|
+| 在右边（默认） | 在 Windows 右边 |
+| 在左边 | 在 Windows 左边 |
+| 在上边 | 在 Windows 上方 |
+| 在下边 | 在 Windows 下方 |
+
+本机名称与对面名称必须和另一台填写的一致。
+
+---
+
+## 6. 命令行（可选）
+
+图形界面够用时不必看本节。需要脚本或远程排查时：
 
 ```powershell
 # Windows
@@ -116,43 +141,19 @@ cd f:\projectData\shareMouseAndkey
 ./target/release/skm-app client --name mac --connect 192.168.110.94
 ```
 
----
-
-## 5. 屏幕方位配置
-
-`--right mac` 的含义是「mac 这块屏幕在我右边」。按实际摆放选择：
-
-| 参数 | Mac 的物理位置 |
-|---|---|
-| `--right mac` | 在 Windows 右边 |
-| `--left mac` | 在 Windows 左边 |
-| `--top mac` | 在 Windows 上方 |
-| `--bottom mac` | 在 Windows 下方 |
-
-**名字必须对应**，写错会连不上：
-
-```
-Windows:  --name win   --right mac
-                              └────┐ 两处必须一致
-macOS:                 --name mac
-```
-
----
-
-## 6. 常用参数
+首次命令行配对再加 `--pair`，在终端输入 `y` 确认。
 
 | 参数 | 作用 | 默认 |
 |---|---|---|
-| `--edge-resistance <像素>` | 穿梭所需的持续推动量，调大更防误触 | 24 |
-| `--no-modifier-swap` | 关闭 Ctrl ↔ Command 自动换位 | 默认开启换位 |
+| `--edge-resistance <像素>` | 穿梭所需的持续推动量 | 24 |
+| `--no-modifier-swap` | 关闭 Ctrl ↔ Command 自动换位 | 默认开启 |
 | `--download-dir <路径>` | 接收文件的存放目录 | 系统临时目录 |
 | `--listen <地址:端口>` | 服务端监听地址 | `0.0.0.0:24810` |
-| `-v` / `-vv` | 提高日志详细度 | 静默 |
+| `-v` / `-vv` | 提高日志详细度 | 常规 |
 
-配对管理：
 ```bash
-skm-app peers            # 列出已配对机器及其指纹
-skm-app unpair mac       # 移除配对，下次需重新配对
+skm-app peers            # 列出已配对机器
+skm-app unpair mac       # 移除配对
 ```
 
 ---
@@ -174,12 +175,14 @@ skm-app unpair mac       # 移除配对，下次需重新配对
 
 | 现象 | 原因与处理 |
 |---|---|
-| Mac 报权限错误退出 | 终端未授权，或授权后未 Cmd+Q 重启终端 |
-| 连不上服务端 | 两机不在同一局域网；IP 写错；Windows 防火墙拦截（本机防火墙当前为关闭状态） |
-| 提示未配对 | 两端都加 `--pair` 重新配对一次 |
-| 提示证书不匹配 | 对方重装过或换了机器。执行 `skm-app unpair <名字>` 后重新配对 |
-| 指针推到边缘不过去 | 对面未连接（此时边缘为实心，属正常保护）；或推动距离不足 |
-| 配对时敲 y 无反应 | 程序在后台运行，读不到键盘输入。必须前台运行 |
+| 双击没反应 / 仍是黑窗口要敲命令 | 跑的还是旧版。关掉旧进程，改用 `SKM.exe` 或 `skm-app-gui.exe` |
+| 必须先按 Win 键才能在 Mac 打字 | 已修。请关掉旧程序，换新的 `SKM.exe`；Mac 也要重新编译 |
+| 快捷键在 Windows 上触发了（开始菜单、粘贴等） | 同样换新版。指针在 Mac 上时 Win/Ctrl 不应再落到 Windows |
+| Mac 报权限错误 | 终端未授权，或授权后未 Cmd+Q 重启终端 |
+| 连不上主机 | 两机不在同一局域网；IP 写错；Windows 防火墙拦截 |
+| 提示未配对 | 两端都勾选「允许新设备配对」再开始一次 |
+| 提示证书不匹配 | 对方重装过。窗口点「打开配置目录」，或执行 `skm-app unpair <名字>` 后重新配对 |
+| 指针推到边缘不过去 | 对面未连接（边缘为实心，属正常保护）；或推动距离不足 |
 | 粘贴不出文件 | 大文件仍在后台传输，等日志出现 `clipboard files ready to paste` |
 
 ---
@@ -189,7 +192,7 @@ skm-app unpair mac       # 移除配对，下次需重新配对
 以下为操作系统安全边界，任何同类软件都无法绕过：
 
 - UAC 提权弹窗、锁屏界面、Ctrl+Alt+Del 安全桌面 —— 无法注入输入
-- Windows 上控制管理员权限窗口，需以管理员身份运行 server
+- Windows 上控制管理员权限窗口，需以管理员身份运行主机
 - macOS 每次系统大版本升级后，隐私授权可能被重置，需重新授权
 
 其他限制：
@@ -201,13 +204,14 @@ skm-app unpair mac       # 移除配对，下次需重新配对
 
 ## 10. 数据与安全
 
-配置目录：
+配置目录（窗口里「打开配置目录」可直达）：
 
 - Windows：`%APPDATA%\skm\`
 - macOS：`~/Library/Application Support/skm/`
 
 | 文件 | 内容 |
 |---|---|
+| `settings.toml` | 窗口里记住的角色、名称、IP、是否自动开始 |
 | `machine-cert.der` | 本机证书，即机器身份 |
 | `machine-key.der` | 私钥，**泄露等同身份被冒用，切勿外传** |
 | `peers.toml` | 已配对机器的指纹记录 |

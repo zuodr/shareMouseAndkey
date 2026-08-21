@@ -15,6 +15,7 @@ use skm_core::Message;
 use skm_net::{FrameReader, FrameWriter, Fingerprint, PeerFingerprint, TlsIdentity, TrustPolicy};
 use skm_platform::{CaptureEvent, InputCapture, InputInjector};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::AsyncWrite;
 use tokio::net::{TcpListener, TcpStream};
@@ -42,6 +43,14 @@ struct Registration {
 }
 
 pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
+    let (_keep_alive, stop) = crate::stop::channel();
+    run_with_stop(args, stop).await
+}
+
+pub async fn run_with_stop(
+    args: ServerArgs,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<()> {
     let local = ScreenId::new(&args.name);
     let geometry = skm_platform::screen_geometry().context("reading screen geometry")?;
 
@@ -116,6 +125,13 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
         height = geometry.height,
         "server ready"
     );
+    crate::logbuf::note(&format!(
+        "服务端已就绪：屏幕 {local}，{w}x{h}，监听 {listen}",
+        w = geometry.width,
+        h = geometry.height,
+        listen = args.listen,
+    ));
+    crate::logbuf::note("对面连上后窗口会提示。把鼠标推到屏幕边缘并顶住约半秒即可穿梭。");
 
     let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel::<(ScreenId, Message)>();
     let (register_tx, mut register_rx) = mpsc::unbounded_channel::<Registration>();
@@ -124,9 +140,15 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
 
     loop {
         tokio::select! {
-            // Draining outbound file chunks takes priority so a transfer does not stall
-            // waiting for unrelated traffic.
+            // Pause must be first: a busy mouse hook would otherwise starve the stop
+            // flag forever under `biased`.
             biased;
+
+            _ = crate::stop::until_set(&mut stop) => {
+                let _ = capture.set_intercepting(false);
+                crate::logbuf::note("已暂停");
+                break;
+            }
 
             _ = std::future::ready(()), if session.has_outgoing() => {
                 let msgs = session.pump_outgoing().await?;
@@ -153,7 +175,16 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
             }
 
             Some(reg) = register_rx.recv() => {
-                tracing::info!(screen = %reg.screen, "client joined");
+                tracing::info!(
+                    screen = %reg.screen,
+                    width = reg.geometry.width,
+                    height = reg.geometry.height,
+                    "client joined"
+                );
+                crate::logbuf::note(&format!(
+                    "已连接 {}（{}x{}）。现在可以把鼠标推出屏幕边缘。",
+                    reg.screen, reg.geometry.width, reg.geometry.height
+                ));
                 engine.register_screen(reg.screen.clone(), reg.geometry);
                 clients.insert(reg.screen, reg.handle);
             }
@@ -192,6 +223,7 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
             }
         }
     }
+    Ok(())
 }
 
 fn broadcast(clients: &HashMap<ScreenId, ClientHandle>, messages: Vec<Message>) {
@@ -200,6 +232,47 @@ fn broadcast(clients: &HashMap<ScreenId, ClientHandle>, messages: Vec<Message>) 
             let _ = handle.tx.send(msg.clone());
         }
     }
+}
+
+fn log_local_cursor(engine: &SwitchEngine, x: i32, y: i32) {
+    static FIRST: AtomicBool = AtomicBool::new(true);
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+    let (w, h) = engine.local_size();
+    if FIRST.swap(false, Ordering::Relaxed) {
+        tracing::info!(x, y, width = w, height = h, "mouse hook is live");
+        crate::logbuf::note(&format!(
+            "鼠标钩子已工作：当前指针 ({x},{y})，屏幕 {w}x{h}",
+            w = w,
+            h = h
+        ));
+    }
+
+    let near_right = x >= w.saturating_sub(16);
+    let near_left = x <= 16;
+    let near_top = y <= 16;
+    let near_bottom = y >= h.saturating_sub(16);
+    if !(near_right || near_left || near_top || near_bottom) {
+        return;
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 400 {
+        return;
+    }
+    LAST_MS.store(now, Ordering::Relaxed);
+    tracing::info!(
+        x,
+        y,
+        width = w,
+        height = h,
+        overshoot = engine.overshoot(),
+        "near screen edge"
+    );
 }
 
 /// Routes one captured input event through the switch engine.
@@ -213,8 +286,7 @@ fn handle_capture(
 ) -> anyhow::Result<()> {
     match event {
         CaptureEvent::CursorAt { x, y } => {
-            // While the pointer is free on this machine the OS clamps it at the border,
-            // so handover is detected from a stalled edge position rather than a delta.
+            log_local_cursor(engine, x, y);
             apply_transition(
                 engine.on_local_cursor(x, y),
                 engine,
@@ -306,12 +378,19 @@ fn apply_transition(
                 // so a missing handle here would be a bug rather than a machine
                 // that is merely switched off.
                 if let Some(handle) = clients.get(&to) {
+                    // Drop leftover keys on the client before the pointer arrives.
+                    let _ = handle.tx.send(Message::ReleaseAll);
                     let _ = handle.tx.send(Message::Enter {
                         x: entry.0,
                         y: entry.1,
                         mods: skm_core::keycode::Modifiers::empty(),
                     });
                     tracing::info!(screen = %to, x = entry.0, y = entry.1, "pointer moved to a remote screen");
+                    crate::logbuf::note(&format!(
+                        "指针已切到 {to}（入口 {x},{y}）",
+                        x = entry.0,
+                        y = entry.1
+                    ));
                 } else {
                     tracing::error!(screen = %to, "handed over to an unknown client");
                     capture.set_intercepting(false)?;
