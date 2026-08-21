@@ -138,9 +138,8 @@ impl SkmGui {
             tray_bridge,
             _instance: instance,
         };
-        skm_platform::request_input_permission();
         if !skm_platform::has_input_permission() {
-            skm_platform::open_input_permission_settings();
+            skm_platform::request_input_permission();
         }
         this
     }
@@ -151,9 +150,8 @@ impl SkmGui {
         }
         if !skm_platform::has_input_permission() {
             skm_platform::request_input_permission();
-            skm_platform::open_input_permission_settings();
             self.error = Some(
-                "需要授权才能控制键鼠。请在弹出的系统窗口点「打开系统设置」，打开 SKM 的开关，然后完全退出本程序再打开。".into(),
+                "还没有「辅助功能」权限。点「打开系统设置授权」，打开 SKM 的开关，然后 Cmd+Q 退出再打开。".into(),
             );
             return;
         }
@@ -420,7 +418,7 @@ impl eframe::App for SkmGui {
                         ui,
                         WARN,
                         WARN_DIM,
-                        "macOS 需要授权「辅助功能」和「输入监控」。点下面的按钮会打开系统设置。",
+                        "macOS 还没有「辅助功能」权限。点下面按钮打开系统设置，打开 SKM 的开关。",
                     );
                     ui.add_space(8.0);
                     if outline_button(ui, "打开系统设置授权", true, ui.available_width())
@@ -473,10 +471,9 @@ impl eframe::App for SkmGui {
                         egui::RichText::new(
                             "1. 把本项目拷到 Mac，在终端执行：bash make-macos-app.sh\n\
                              2. 把生成的 SKM.app 拖到「应用程序」\n\
-                             3. 双击 SKM，会弹出系统授权。点「打开系统设置」，打开 SKM 的开关\n\
-                             4. 辅助功能和输入监控都要打开。然后用 Cmd+Q 退出，再重新打开\n\
-                             5. 角色选「客户端」，主机 IP 填 Windows 上显示的地址，点「开始共享」\n\
-                             6. Windows 先点开始，Mac 再点开始。已配对过就不用再勾选配对。",
+                             3. 双击 SKM。若弹出授权，点「打开系统设置」，只打开「辅助功能」里 SKM 的开关\n\
+                             4. 用 Cmd+Q 退出，再重新打开。角色选「客户端」，填 Windows 的 IP，点「开始共享」\n\
+                             5. Windows 先点开始，Mac 再点开始。已配对过就不用再勾选配对。",
                         )
                         .size(13.0)
                         .color(TEXT),

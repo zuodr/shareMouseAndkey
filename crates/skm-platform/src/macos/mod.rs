@@ -30,28 +30,21 @@ extern "C" {
     fn AXIsProcessTrustedWithOptions(options: core_foundation::dictionary::CFDictionaryRef) -> u8;
 }
 
-#[link(name = "CoreGraphics", kind = "framework")]
-extern "C" {
-    fn CGPreflightListenEventAccess() -> bool;
-    fn CGRequestListenEventAccess() -> bool;
-    fn CGRequestPostEventAccess() -> bool;
-}
-
-/// Whether the OS will let this process capture and inject input.
+/// Whether the OS will let this process inject input (Mac as client).
+///
+/// Only Accessibility is required for that. Input Monitoring is for capturing keys
+/// when Mac is the host; requiring it here made the app nag forever after the user
+/// had already switched Accessibility on.
 pub fn has_input_permission() -> bool {
-    ax_trusted() && unsafe { CGPreflightListenEventAccess() }
+    ax_trusted()
 }
 
-/// Pop the system permission dialogs (Accessibility + Input Monitoring).
+/// Show the system Accessibility prompt once, if needed.
 pub fn request_input_permission() {
-    if has_input_permission() {
+    if ax_trusted() {
         return;
     }
     ax_prompt();
-    unsafe {
-        let _ = CGRequestListenEventAccess();
-        let _ = CGRequestPostEventAccess();
-    }
 }
 
 /// Jump to the Accessibility privacy list in System Settings.

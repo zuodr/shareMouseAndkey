@@ -110,7 +110,7 @@ PLIST
 # 用 "-" 表示 ad-hoc 签名：不需要开发者证书，但会写入稳定的代码标识，
 # 权限授予因此可以跨重新编译保留。
 echo "==> ad-hoc 签名"
-codesign --force --deep --sign - "$BUNDLE" 2>/dev/null || {
+codesign --force --deep --identifier "$BUNDLE_ID" --sign - "$BUNDLE" 2>/dev/null || {
     echo "警告：签名失败，应用仍可运行，但每次重新编译后可能需要重新授权。" >&2
 }
 
@@ -125,11 +125,8 @@ echo "完成：$(pwd)/$BUNDLE"
 echo
 echo "接下来："
 echo "  1. 双击 $BUNDLE 启动"
-echo "  2. 首次运行需要授权，在「系统设置 → 隐私与安全性」中："
-echo "       · 辅助功能   → 添加 ${APP_NAME}"
-echo "       · 输入监控   → 添加 ${APP_NAME}"
-echo "     （拖动 $BUNDLE 到列表里，或点 + 号选择它）"
-echo "  3. 授权后完全退出 ${APP_NAME} 再重新打开"
+echo "  2. 若弹出授权，点「打开系统设置」，在「辅助功能」里打开 ${APP_NAME}"
+echo "  3. 授权后 Cmd+Q 完全退出 ${APP_NAME} 再重新打开"
 echo
 echo "提示：授权对象现在是 ${APP_NAME} 本身，不再是终端。"
 echo "     若之前授权过「终端」，可以从列表中移除。"
