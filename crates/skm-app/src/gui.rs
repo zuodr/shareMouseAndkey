@@ -671,13 +671,8 @@ impl eframe::App for SkmGui {
                                 self.start();
                             }
 
-                            if has_tray {
-                                ui.vertical(|ui| {
-                                    ui.add_space(7.0);
-                                    if outline_button(ui, "隐藏后台", true, hide_w, 40.0).clicked() {
-                                        self.hide_to_tray(ui.ctx());
-                                    }
-                                });
+                            if has_tray && outline_button(ui, "隐藏后台", true, hide_w, 54.0).clicked() {
+                                self.hide_to_tray(ui.ctx());
                             }
                         });
 
@@ -1378,12 +1373,12 @@ fn outline_button(ui: &mut Ui, text: &str, enabled: bool, width: f32, height: f3
     let fg = if enabled { pal().text } else { pal().muted };
 
     ui.painter()
-        .rect(rect, CornerRadius::same(8), fill, stroke, StrokeKind::Inside);
+        .rect(rect, CornerRadius::same(12), fill, stroke, StrokeKind::Inside);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         text,
-        FontId::new(13.0, FontFamily::Proportional),
+        FontId::new(14.0, FontFamily::Proportional),
         fg,
     );
     if enabled && hovered {
