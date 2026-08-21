@@ -23,8 +23,8 @@ if [[ "$(uname)" != "Darwin" ]]; then
     exit 1
 fi
 
-# ---- 版本号取自 Cargo.toml，避免与程序里显示的版本对不上 ----
-VERSION=$(grep -m1 '^version' crates/skm-app/Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+# ---- 版本号取自工作区根 Cargo.toml（各 crate 用 version.workspace = true）----
+VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
 VERSION=${VERSION:-0.1.0}
 
 APP_NAME="SKM"
