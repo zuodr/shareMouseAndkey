@@ -122,7 +122,7 @@ impl SkmGui {
             });
         }
 
-        Self {
+        let this = Self {
             settings: Settings::load(),
             pair_rx,
             pending_pair: None,
@@ -137,7 +137,12 @@ impl SkmGui {
             tray: create_tray(Arc::clone(&tray_bridge), ctx),
             tray_bridge,
             _instance: instance,
+        };
+        skm_platform::request_input_permission();
+        if !skm_platform::has_input_permission() {
+            skm_platform::open_input_permission_settings();
         }
+        this
     }
 
     fn start(&mut self) {
@@ -145,8 +150,10 @@ impl SkmGui {
             return;
         }
         if !skm_platform::has_input_permission() {
+            skm_platform::request_input_permission();
+            skm_platform::open_input_permission_settings();
             self.error = Some(
-                "尚未授予输入权限。macOS 请在「系统设置 → 隐私与安全性」中为本程序打开「辅助功能」和「输入监控」，然后重新打开本窗口。".into(),
+                "需要授权才能控制键鼠。请在弹出的系统窗口点「打开系统设置」，打开 SKM 的开关，然后完全退出本程序再打开。".into(),
             );
             return;
         }
@@ -413,11 +420,15 @@ impl eframe::App for SkmGui {
                         ui,
                         WARN,
                         WARN_DIM,
-                        &format!(
-                            "macOS 还没有授予辅助功能 / 输入监控权限。请在「系统设置 → 隐私与安全性」中添加 {}。",
-                            permission_subject()
-                        ),
+                        "macOS 需要授权「辅助功能」和「输入监控」。点下面的按钮会打开系统设置。",
                     );
+                    ui.add_space(8.0);
+                    if outline_button(ui, "打开系统设置授权", true, ui.available_width())
+                        .clicked()
+                    {
+                        skm_platform::request_input_permission();
+                        skm_platform::open_input_permission_settings();
+                    }
                 }
 
                 ui.add_space(14.0);
@@ -460,15 +471,12 @@ impl eframe::App for SkmGui {
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(
-                            "1. 把本项目拷到 Mac，在终端执行：cargo build --release\n\
-                             2. 再执行：bash make-macos-app.sh   （生成可双击的 SKM.app）\n\
-                             3. 系统设置 → 隐私与安全性 → 辅助功能、输入监控，都添加 SKM\n\
-                             4. 双击 SKM.app 启动\n\
-                             5. 角色选「客户端」，主机 IP 填上面显示的地址，点「开始共享」\n\
-                             6. Windows 先点开始，Mac 再点开始。已配对过就不用再勾选配对。\n\
-                             \n\
-                             不打包成 SKM.app 也能跑（直接运行 ./target/release/skm-app），\n\
-                             但那样授权对象是终端，且每次重新编译后权限都会失效。",
+                            "1. 把本项目拷到 Mac，在终端执行：bash make-macos-app.sh\n\
+                             2. 把生成的 SKM.app 拖到「应用程序」\n\
+                             3. 双击 SKM，会弹出系统授权。点「打开系统设置」，打开 SKM 的开关\n\
+                             4. 辅助功能和输入监控都要打开。然后用 Cmd+Q 退出，再重新打开\n\
+                             5. 角色选「客户端」，主机 IP 填 Windows 上显示的地址，点「开始共享」\n\
+                             6. Windows 先点开始，Mac 再点开始。已配对过就不用再勾选配对。",
                         )
                         .size(13.0)
                         .color(TEXT),
@@ -1120,29 +1128,6 @@ fn lan_rank(ip: &str) -> u8 {
         1 // 企业网，也常见于 VPN
     } else {
         2 // 172.16-31 多被 Docker、WSL 与虚拟网卡占用
-    }
-}
-
-/// 系统记录输入权限时所针对的对象。
-///
-/// macOS 按「启动这个进程的东西」授予辅助功能与输入监控：双击 .app 时是这个
-/// app 自身，直接运行裸二进制时则是终端。提示错了，用户会把权限授到一个不生效
-/// 的对象上，然后看到程序毫无反应却找不到原因。
-fn permission_subject() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        let bundled = std::env::current_exe()
-            .map(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"))
-            .unwrap_or(false);
-        if bundled {
-            "SKM"
-        } else {
-            "终端（或 iTerm）"
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        "本程序"
     }
 }
 

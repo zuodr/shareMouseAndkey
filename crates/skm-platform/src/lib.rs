@@ -168,6 +168,22 @@ pub fn has_input_permission() -> bool {
     }
 }
 
+/// Ask the OS to show its permission prompts. No-op on Windows.
+pub fn request_input_permission() {
+    #[cfg(target_os = "macos")]
+    {
+        macos::request_input_permission();
+    }
+}
+
+/// Open the macOS privacy pane for Accessibility. No-op on Windows.
+pub fn open_input_permission_settings() {
+    #[cfg(target_os = "macos")]
+    {
+        macos::open_input_permission_settings();
+    }
+}
+
 /// Creates the input capture backend for this platform.
 ///
 /// These factories are what keep `cfg` attributes out of the application layer: the
