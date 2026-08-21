@@ -6,6 +6,7 @@ mod client;
 mod clipboard_sync;
 mod config;
 mod gui;
+mod instance;
 mod logbuf;
 mod pairing;
 mod server;

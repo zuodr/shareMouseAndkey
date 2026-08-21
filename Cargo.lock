@@ -3831,6 +3831,7 @@ dependencies = [
  "eframe",
  "if-addrs",
  "image",
+ "raw-window-handle",
  "serde",
  "skm-core",
  "skm-net",
@@ -3841,6 +3842,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "windows 0.62.2",
  "winresource",
 ]
 

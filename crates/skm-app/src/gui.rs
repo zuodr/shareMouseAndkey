@@ -8,8 +8,9 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Rect,
     Sense, Shadow, Stroke, StrokeKind, Ui, Vec2,
 };
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,6 +32,17 @@ const WARN_DIM: Color32 = Color32::from_rgb(255, 237, 213);
 const ON_ACCENT: Color32 = Color32::from_rgb(255, 255, 255);
 
 pub fn run() -> anyhow::Result<()> {
+    match crate::instance::claim() {
+        crate::instance::Claim::AlreadyRunning => {
+            crate::instance::activate_existing();
+            crate::instance::alert_already_running();
+            return Ok(());
+        }
+        crate::instance::Claim::Primary(guard) => start_window(guard),
+    }
+}
+
+fn start_window(instance: crate::instance::InstanceGuard) -> anyhow::Result<()> {
     let (pair_tx, pair_rx) = mpsc::channel::<PairAsk>();
     pairing::install_gui_prompt(pair_tx);
 
@@ -56,10 +68,17 @@ pub fn run() -> anyhow::Result<()> {
         Box::new(move |cc| {
             install_cjk_fonts(&cc.egui_ctx);
             apply_theme(&cc.egui_ctx);
-            Ok(Box::new(SkmGui::new(pair_rx, cc.egui_ctx.clone())))
+            Ok(Box::new(SkmGui::new(pair_rx, cc, instance)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("窗口启动失败: {e}"))
+}
+
+struct TrayBridge {
+    hidden: AtomicBool,
+    show: AtomicBool,
+    quit: AtomicBool,
+    hwnd: AtomicIsize,
 }
 
 struct SkmGui {
@@ -75,31 +94,32 @@ struct SkmGui {
     lan_addresses: Vec<LanAddress>,
     stop_tx: Option<tokio::sync::watch::Sender<bool>>,
     tray: Option<TrayHandle>,
-    /// 窗口是否已收进通知区域。共享在此期间照常运行。
-    ///
-    /// 与心跳线程共享：隐藏之后 eframe 不会再自行重绘，需要有人从外部把
-    /// UI 线程唤起来取托盘事件。
-    hidden: Arc<AtomicBool>,
+    tray_bridge: Arc<TrayBridge>,
+    _instance: crate::instance::InstanceGuard,
 }
 
 impl SkmGui {
-    fn new(pair_rx: mpsc::Receiver<PairAsk>, ctx: egui::Context) -> Self {
+    fn new(
+        pair_rx: mpsc::Receiver<PairAsk>,
+        cc: &eframe::CreationContext<'_>,
+        instance: crate::instance::InstanceGuard,
+    ) -> Self {
+        let ctx = cc.egui_ctx.clone();
         let (session_tx, session_rx) = mpsc::channel();
-        let hidden = Arc::new(AtomicBool::new(false));
+        let tray_bridge = Arc::new(TrayBridge {
+            hidden: AtomicBool::new(false),
+            show: AtomicBool::new(false),
+            quit: AtomicBool::new(false),
+            hwnd: AtomicIsize::new(0),
+        });
+        remember_hwnd(&tray_bridge, cc);
 
-        // 隐藏期间界面不再变化，egui 也就不再重绘，poll_tray 便无人调用 ——
-        // 托盘图标会点不动，窗口再也唤不回来。这个心跳只在隐藏时唤醒 UI 线程。
         {
-            let hidden = Arc::clone(&hidden);
+            let bridge = Arc::clone(&tray_bridge);
             let ctx = ctx.clone();
-            let _ = std::thread::Builder::new()
-                .name("skm-tray-wake".into())
-                .spawn(move || loop {
-                    std::thread::sleep(Duration::from_millis(250));
-                    if hidden.load(Ordering::Relaxed) {
-                        ctx.request_repaint();
-                    }
-                });
+            crate::instance::spawn_restore_waiter(&instance, move || {
+                tray_request_show(&bridge, &ctx);
+            });
         }
 
         Self {
@@ -114,8 +134,9 @@ impl SkmGui {
             error: None,
             lan_addresses: list_lan_addresses(),
             stop_tx: None,
-            tray: create_tray(),
-            hidden,
+            tray: create_tray(Arc::clone(&tray_bridge), ctx),
+            tray_bridge,
+            _instance: instance,
         }
     }
 
@@ -201,51 +222,32 @@ impl SkmGui {
         }
     }
 
-    /// 收进通知区域：窗口隐藏，任务栏按钮随之消失，共享继续运行。
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
         if self.tray.is_none() {
-            // 没有托盘图标就藏起来的话，窗口将再也无法被唤回。
             return;
         }
-        self.hidden.store(true, Ordering::Relaxed);
+        self.tray_bridge.hidden.store(true, Ordering::SeqCst);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        crate::logbuf::note("已转入后台，可从右下角托盘图标唤回窗口。");
+        crate::logbuf::note("已转入后台。点击托盘图标可唤出窗口，右键可退出。");
     }
 
     fn restore_from_tray(&mut self, ctx: &egui::Context) {
-        self.hidden.store(false, Ordering::Relaxed);
+        self.tray_bridge.hidden.store(false, Ordering::SeqCst);
+        crate::instance::show_window(self.tray_bridge.hwnd.load(Ordering::Relaxed));
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
     }
 
-    /// 处理托盘的点击与菜单选择。
-    ///
-    /// 窗口隐藏后 egui 不会因为界面变化而重绘，全靠 update 里那个固定间隔的
-    /// request_repaint 把这里带起来，否则点击托盘将毫无反应。
     fn poll_tray(&mut self, ctx: &egui::Context) {
-        let Some(tray) = &self.tray else {
-            return;
-        };
-        let (show_id, quit_id) = (tray.show_id.clone(), tray.quit_id.clone());
-
-        while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
-            // 只认左键按下：鼠标划过与右键要留给菜单。
-            if let tray_icon::TrayIconEvent::Click {
-                button: tray_icon::MouseButton::Left,
-                button_state: tray_icon::MouseButtonState::Down,
-                ..
-            } = event
-            {
-                self.restore_from_tray(ctx);
-            }
+        if self.tray_bridge.show.swap(false, Ordering::SeqCst) {
+            self.restore_from_tray(ctx);
         }
-
-        while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
-            if event.id == show_id {
-                self.restore_from_tray(ctx);
-            } else if event.id == quit_id {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+        if self.tray_bridge.quit.swap(false, Ordering::SeqCst) {
+            self.tray_bridge.hidden.store(false, Ordering::SeqCst);
+            crate::instance::close_window(self.tray_bridge.hwnd.load(Ordering::Relaxed));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -258,12 +260,13 @@ impl SkmGui {
 }
 
 impl eframe::App for SkmGui {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        remember_hwnd(&self.tray_bridge, frame);
         self.poll_session();
         self.poll_tray(ctx);
 
-        // 隐藏期间不必绘制界面，托盘事件已在上面取过了。
-        if self.hidden.load(Ordering::Relaxed) {
+        if self.tray_bridge.hidden.load(Ordering::Relaxed) {
+            ctx.request_repaint_after(Duration::from_millis(250));
             return;
         }
 
@@ -306,6 +309,9 @@ impl eframe::App for SkmGui {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
+                    .scroll_bar_visibility(
+                        egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                    )
                     .show(ui, |ui| {
                 header(ui, self.running, self.settings.role);
 
@@ -416,12 +422,13 @@ impl eframe::App for SkmGui {
 
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    // 没有托盘图标就不提供收起功能：窗口藏起来将唤不回来。
                     let has_tray = self.tray.is_some();
                     let gap = ui.spacing().item_spacing.x;
                     let secondary_w = if has_tray { 132.0 } else { 0.0 };
-                    let main_w = (ui.available_width() - secondary_w - if has_tray { gap } else { 0.0 })
-                        .max(140.0);
+                    let main_w = (ui.available_width()
+                        - secondary_w
+                        - if has_tray { gap } else { 0.0 })
+                    .max(140.0);
 
                     if self.running {
                         let label = if self.pausing { "正在暂停…" } else { "暂停" };
@@ -628,17 +635,9 @@ fn apply_theme(ctx: &egui::Context) {
     style.visuals.menu_corner_radius = CornerRadius::same(10);
     style.visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
     style.visuals.window_shadow = Shadow::NONE;
-    // 默认 floating 滚动条会叠在文字和「复制」按钮上，而且前景色接近纯黑。
-    // 改成占位的细条，内容往左让开，滚动时不再挡住界面。
-    style.spacing.scroll = {
-        let mut scroll = egui::style::ScrollStyle::solid();
-        scroll.bar_width = 6.0;
-        scroll.bar_inner_margin = 10.0;
-        scroll.bar_outer_margin = 2.0;
-        scroll.handle_min_length = 24.0;
-        scroll.foreground_color = true;
-        scroll
-    };
+    // 不画滚动条：egui 的条会因为裁剪被挪到内容上面，挡住「复制」等按钮。
+    // 鼠标滚轮和拖动仍可滚动。
+    style.spacing.scroll = egui::style::ScrollStyle::solid();
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
     style.spacing.button_padding = Vec2::new(12.0, 7.0);
     style.spacing.indent = 12.0;
@@ -893,6 +892,9 @@ fn log_panel(ui: &mut Ui) {
                 .stick_to_bottom(true)
                 .max_height(height)
                 .auto_shrink([false, false])
+                .scroll_bar_visibility(
+                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                )
                 .show(ui, |ui| {
                     ui.add(
                         egui::Label::new(
@@ -1165,18 +1167,13 @@ fn app_icon() -> Option<egui::IconData> {
     })
 }
 
-/// 托盘图标及其菜单项的标识。
 struct TrayHandle {
-    /// 必须持有：一旦释放，图标会立刻从通知区域消失。
     _icon: tray_icon::TrayIcon,
-    show_id: tray_icon::menu::MenuId,
-    quit_id: tray_icon::menu::MenuId,
 }
 
-/// 在通知区域创建图标。失败时返回 None —— 没有托盘只是少一个便利功能，
-/// 不该让整个程序起不来。
-fn create_tray() -> Option<TrayHandle> {
-    use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
+fn create_tray(bridge: Arc<TrayBridge>, ctx: egui::Context) -> Option<TrayHandle> {
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
     let (rgba, width, height) = icon_rgba()?;
     let icon = tray_icon::Icon::from_rgba(rgba, width, height).ok()?;
@@ -1193,16 +1190,69 @@ fn create_tray() -> Option<TrayHandle> {
 
     let icon = tray_icon::TrayIconBuilder::new()
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
         .with_tooltip("SKM 共享键鼠")
         .with_icon(icon)
         .build()
         .ok()?;
 
-    Some(TrayHandle {
-        _icon: icon,
-        show_id,
-        quit_id,
-    })
+    let show_bridge = Arc::clone(&bridge);
+    let show_ctx = ctx.clone();
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Down | MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => tray_request_show(&show_bridge, &show_ctx),
+            _ => {}
+        }
+    }));
+
+    let menu_bridge = Arc::clone(&bridge);
+    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        if event.id == show_id {
+            tray_request_show(&menu_bridge, &ctx);
+        } else if event.id == quit_id {
+            tray_request_quit(&menu_bridge, &ctx);
+        }
+    }));
+
+    Some(TrayHandle { _icon: icon })
+}
+
+fn tray_request_show(bridge: &TrayBridge, ctx: &egui::Context) {
+    bridge.hidden.store(false, Ordering::SeqCst);
+    bridge.show.store(true, Ordering::SeqCst);
+    crate::instance::show_window(bridge.hwnd.load(Ordering::Relaxed));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    ctx.request_repaint();
+}
+
+fn tray_request_quit(bridge: &TrayBridge, ctx: &egui::Context) {
+    bridge.quit.store(true, Ordering::SeqCst);
+    bridge.hidden.store(false, Ordering::SeqCst);
+    crate::instance::close_window(bridge.hwnd.load(Ordering::Relaxed));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    ctx.request_repaint();
+}
+
+fn remember_hwnd(bridge: &TrayBridge, source: &impl HasWindowHandle) {
+    if bridge.hwnd.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    let Ok(handle) = source.window_handle() else {
+        return;
+    };
+    if let RawWindowHandle::Win32(w) = handle.as_raw() {
+        bridge.hwnd.store(w.hwnd.get(), Ordering::Relaxed);
+    }
 }
 
 fn open_config_dir() {

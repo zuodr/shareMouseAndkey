@@ -1,0 +1,199 @@
+//! One GUI at a time: a second launch tells the first window to show itself.
+
+pub enum Claim {
+    Primary(InstanceGuard),
+    AlreadyRunning,
+}
+
+/// Keeps the singleton mutex alive for the life of the process.
+pub struct InstanceGuard {
+    #[cfg(windows)]
+    _mutex: isize,
+    #[cfg(windows)]
+    restore: isize,
+}
+
+pub fn claim() -> Claim {
+    #[cfg(windows)]
+    {
+        win::claim()
+    }
+    #[cfg(not(windows))]
+    {
+        Claim::Primary(InstanceGuard {})
+    }
+}
+
+/// Wake the already-running window and tell the user it is still open.
+pub fn activate_existing() {
+    #[cfg(windows)]
+    win::activate_existing();
+}
+
+pub fn alert_already_running() {
+    #[cfg(windows)]
+    win::alert_already_running();
+    #[cfg(not(windows))]
+    {
+        eprintln!("SKM 已经在运行。");
+    }
+}
+
+/// Wait until another process (or ourselves) asks the window to come back.
+pub fn spawn_restore_waiter(guard: &InstanceGuard, on_restore: impl Fn() + Send + 'static) {
+    #[cfg(windows)]
+    {
+        let handle = guard.restore;
+        if handle == 0 {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("skm-restore".into())
+            .spawn(move || loop {
+                if win::wait_restore(handle) {
+                    on_restore();
+                } else {
+                    break;
+                }
+            });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (guard, on_restore);
+    }
+}
+
+pub fn show_window(hwnd_bits: isize) {
+    #[cfg(windows)]
+    win::show_hwnd(hwnd_bits);
+    #[cfg(not(windows))]
+    let _ = hwnd_bits;
+}
+
+pub fn close_window(hwnd_bits: isize) {
+    #[cfg(windows)]
+    win::close_hwnd(hwnd_bits);
+    #[cfg(not(windows))]
+    let _ = hwnd_bits;
+}
+
+#[cfg(windows)]
+mod win {
+    use super::{Claim, InstanceGuard};
+    use windows::core::w;
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, HANDLE, HWND, LPARAM, WPARAM, ERROR_ALREADY_EXISTS, WAIT_OBJECT_0,
+    };
+    use windows::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
+        INFINITE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, BringWindowToTop, FindWindowW, MessageBoxW, PostMessageW,
+        SetForegroundWindow, ShowWindow, ASFW_ANY, MB_ICONINFORMATION, MB_OK, SW_RESTORE, SW_SHOW,
+        WM_CLOSE,
+    };
+
+    const MUTEX_NAME: windows::core::PCWSTR = w!("Local\\SKM.GuiSingleton");
+    const EVENT_NAME: windows::core::PCWSTR = w!("Local\\SKM.GuiRestore");
+    const WINDOW_TITLE: windows::core::PCWSTR = w!("SKM");
+
+    pub fn claim() -> Claim {
+        unsafe {
+            let mutex = match CreateMutexW(None, true, MUTEX_NAME) {
+                Ok(h) => h,
+                Err(_) => {
+                    return Claim::Primary(InstanceGuard {
+                        _mutex: 0,
+                        restore: create_restore_event(),
+                    });
+                }
+            };
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(mutex);
+                return Claim::AlreadyRunning;
+            }
+            Claim::Primary(InstanceGuard {
+                _mutex: handle_bits(mutex),
+                restore: create_restore_event(),
+            })
+        }
+    }
+
+    fn create_restore_event() -> isize {
+        unsafe {
+            CreateEventW(None, false, false, EVENT_NAME)
+                .map(handle_bits)
+                .unwrap_or(0)
+        }
+    }
+
+    pub fn activate_existing() {
+        unsafe {
+            if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, EVENT_NAME) {
+                let _ = SetEvent(event);
+                let _ = CloseHandle(event);
+            }
+        }
+        show_existing_window();
+    }
+
+    pub fn alert_already_running() {
+        unsafe {
+            let _ = MessageBoxW(
+                None,
+                w!("SKM 已经在运行，已切换到现有窗口。"),
+                w!("程序已在运行"),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+    }
+
+    pub fn wait_restore(handle_bits: isize) -> bool {
+        if handle_bits == 0 {
+            return false;
+        }
+        let handle = HANDLE(handle_bits as *mut core::ffi::c_void);
+        unsafe { WaitForSingleObject(handle, INFINITE) == WAIT_OBJECT_0 }
+    }
+
+    pub fn show_hwnd(hwnd_bits: isize) {
+        if hwnd_bits == 0 {
+            show_existing_window();
+            return;
+        }
+        show_window(HWND(hwnd_bits as *mut core::ffi::c_void));
+    }
+
+    pub fn close_hwnd(hwnd_bits: isize) {
+        if hwnd_bits == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_bits as *mut core::ffi::c_void);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn show_existing_window() {
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(windows::core::PCWSTR::null(), WINDOW_TITLE) {
+                show_window(hwnd);
+            }
+        }
+    }
+
+    fn show_window(hwnd: HWND) {
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    fn handle_bits(handle: HANDLE) -> isize {
+        handle.0 as isize
+    }
+}
