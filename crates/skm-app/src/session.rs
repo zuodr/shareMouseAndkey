@@ -7,7 +7,7 @@ use crate::clipboard_sync::{ClipboardSync, PollOutcome};
 use crate::transfer::{self, FileSink, FileSource};
 use anyhow::Context;
 use skm_core::clipboard::{ClipboardFormat, ClipboardOffer, ClipboardPayload};
-use skm_core::proto::TransferId;
+use skm_core::proto::{TransferId, MAX_INLINE_PAYLOAD_BYTES};
 use skm_core::Message;
 use skm_platform::ClipboardBackend;
 use std::path::PathBuf;
@@ -35,6 +35,8 @@ struct ActiveTransfer {
     sink: Option<FileSink>,
     received: Vec<PathBuf>,
     id: TransferId,
+    bytes_received: u64,
+    last_progress_log: u64,
 }
 
 pub struct ClipboardSession {
@@ -67,12 +69,24 @@ impl ClipboardSession {
         })
     }
 
-    /// Polls the local clipboard, returning an announcement when the user copied
+    /// Polls the local clipboard, returning announcements when the user copied
     /// something.
     ///
     /// The platform call runs on a blocking thread: opening the clipboard retries while
     /// another application holds it, which must never stall the input path.
-    pub async fn poll_local(&mut self) -> anyhow::Result<Option<Message>> {
+    pub async fn poll_local(&mut self) -> anyhow::Result<Vec<Message>> {
+        let mut out = Vec::new();
+        if !crate::live::share_files() {
+            if let Some(active) = self.active.take() {
+                out.push(Message::FileCancel {
+                    transfer: active.id,
+                });
+                crate::logbuf::note("文件同步已关闭，已取消接收");
+            }
+            self.outgoing = None;
+            self.served = None;
+        }
+
         let clipboard = Arc::clone(&self.clipboard);
         let change = tokio::task::spawn_blocking(move || {
             let mut guard = clipboard.blocking_lock();
@@ -82,23 +96,24 @@ impl ClipboardSession {
         .unwrap_or(0);
 
         let PollOutcome::Changed { seq } = self.sync.poll(change) else {
-            return Ok(None);
+            return Ok(out);
         };
 
+        let include_files = crate::live::share_files();
         let clipboard = Arc::clone(&self.clipboard);
         let offer = tokio::task::spawn_blocking(move || {
             let mut guard = clipboard.blocking_lock();
-            guard.current_offer(seq)
+            guard.current_offer(seq, include_files)
         })
         .await?;
 
         let Ok(Some(offer)) = offer else {
-            return Ok(None);
+            return Ok(out);
         };
 
         // Remember the absolute paths so the peer can pull them; the offer itself only
         // carries relative paths.
-        if offer.has(ClipboardFormat::Files) {
+        if include_files && offer.has(ClipboardFormat::Files) {
             let clipboard = Arc::clone(&self.clipboard);
             let paths = tokio::task::spawn_blocking(move || {
                 let mut guard = clipboard.blocking_lock();
@@ -115,7 +130,8 @@ impl ClipboardSession {
             files = offer.files.len(),
             "local clipboard changed, announcing"
         );
-        Ok(Some(Message::ClipboardOffer(offer)))
+        out.push(Message::ClipboardOffer(offer));
+        Ok(out)
     }
 
     /// Handles a clipboard or file message from the peer, returning replies to send.
@@ -140,6 +156,16 @@ impl ClipboardSession {
                 self.active = None;
                 Ok(Vec::new())
             }
+            Message::FileCancel { transfer } => {
+                if self.active.as_ref().is_some_and(|a| a.id == transfer) {
+                    self.active = None;
+                    crate::logbuf::note("对面取消了文件传输");
+                }
+                if self.outgoing.as_ref().is_some_and(|(id, _)| *id == transfer) {
+                    self.outgoing = None;
+                }
+                Ok(Vec::new())
+            }
             _ => Ok(Vec::new()),
         }
     }
@@ -155,6 +181,12 @@ impl ClipboardSession {
             tracing::warn!(removed, "dropped unsafe file paths from peer offer");
         }
         self.sync.mark_accepted(offer.seq);
+
+        if !crate::live::share_files() {
+            offer.formats.retain(|f| *f != ClipboardFormat::Files);
+            offer.files.clear();
+            offer.total_bytes = 0;
+        }
 
         let Some(best) = offer.preferred_for_sync(ACCEPTED_FORMATS) else {
             return Ok(Vec::new());
@@ -190,7 +222,23 @@ impl ClipboardSession {
         .await?;
 
         match payload {
-            Ok(payload) => Ok(vec![Message::ClipboardData { seq, payload }]),
+            Ok(payload) => {
+                if payload.byte_len() > MAX_INLINE_PAYLOAD_BYTES {
+                    tracing::warn!(
+                        bytes = payload.byte_len(),
+                        limit = MAX_INLINE_PAYLOAD_BYTES,
+                        ?format,
+                        "clipboard payload is too large to send in one frame"
+                    );
+                    crate::logbuf::note(&format!(
+                        "剪贴板内容太大（{}），超过 {} 上限，已跳过。文件请用资源管理器复制，不要当图片粘贴。",
+                        format_bytes(payload.byte_len() as u64),
+                        format_bytes(MAX_INLINE_PAYLOAD_BYTES as u64),
+                    ));
+                    return Ok(Vec::new());
+                }
+                Ok(vec![Message::ClipboardData { seq, payload }])
+            }
             Err(e) => {
                 tracing::warn!(error = %e, ?format, "could not read local clipboard");
                 Ok(Vec::new())
@@ -247,6 +295,11 @@ impl ClipboardSession {
             dir = %dir.display(),
             "pulling clipboard files"
         );
+        crate::logbuf::note(&format!(
+            "开始接收文件：{} 个，共 {}",
+            queue.len(),
+            format_bytes(offer.total_bytes)
+        ));
 
         if queue.is_empty() {
             // A selection of empty directories: publish immediately.
@@ -265,6 +318,8 @@ impl ClipboardSession {
             sink: None,
             received: Vec::new(),
             id,
+            bytes_received: 0,
+            last_progress_log: 0,
         });
 
         Ok(vec![Message::FileRequest {
@@ -280,6 +335,12 @@ impl ClipboardSession {
         seq: u64,
         index: u32,
     ) -> anyhow::Result<Vec<Message>> {
+        if !crate::live::share_files() {
+            return Ok(vec![Message::FileError {
+                transfer,
+                reason: "file sharing is disabled".into(),
+            }]);
+        }
         let Some((served_seq, paths)) = &self.served else {
             return Ok(vec![Message::FileError {
                 transfer,
@@ -315,6 +376,10 @@ impl ClipboardSession {
 
     /// Emits the next chunk of the file currently being sent.
     pub async fn pump_outgoing(&mut self) -> anyhow::Result<Vec<Message>> {
+        if !crate::live::share_files() {
+            self.outgoing = None;
+            return Ok(Vec::new());
+        }
         let Some((id, source)) = self.outgoing.as_mut() else {
             return Ok(Vec::new());
         };
@@ -343,6 +408,10 @@ impl ClipboardSession {
         data: Vec<u8>,
         last: Option<[u8; 32]>,
     ) -> anyhow::Result<Vec<Message>> {
+        if !crate::live::share_files() {
+            self.active = None;
+            return Ok(Vec::new());
+        }
         let Some(active) = self.active.as_mut() else {
             return Ok(Vec::new());
         };
@@ -358,6 +427,14 @@ impl ClipboardSession {
 
         if let Some(sink) = active.sink.as_mut() {
             sink.write_chunk(&data).await?;
+        }
+        active.bytes_received += data.len() as u64;
+        if active.bytes_received.saturating_sub(active.last_progress_log) >= 8 * 1024 * 1024 {
+            crate::logbuf::note(&format!(
+                "正在接收文件…已收到 {}",
+                format_bytes(active.bytes_received)
+            ));
+            active.last_progress_log = active.bytes_received;
         }
 
         let Some(digest) = last else {
@@ -388,6 +465,10 @@ impl ClipboardSession {
         let published = if roots.is_empty() { active.received } else { roots };
 
         tracing::info!(count = published.len(), "clipboard files ready to paste");
+        crate::logbuf::note(&format!(
+            "文件已就绪，可以粘贴（{}）",
+            format_bytes(active.offer.total_bytes)
+        ));
         self.publish_files(published).await?;
         Ok(Vec::new())
     }
@@ -425,6 +506,21 @@ fn collect_roots(offer: &ClipboardOffer, dir: &std::path::Path) -> Vec<PathBuf> 
         }
     }
     roots
+}
+
+fn format_bytes(n: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    if n as f64 >= GB {
+        format!("{:.1} GB", n as f64 / GB)
+    } else if n as f64 >= MB {
+        format!("{:.1} MB", n as f64 / MB)
+    } else if n >= 1024 {
+        format!("{:.0} KB", n as f64 / KB)
+    } else {
+        format!("{n} B")
+    }
 }
 
 /// Maps an offer index back onto one of the absolute paths being served.

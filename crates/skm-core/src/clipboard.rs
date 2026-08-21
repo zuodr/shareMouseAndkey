@@ -10,14 +10,21 @@
 use crate::screen::ScreenId;
 use serde::{Deserialize, Serialize};
 
+/// Soft cap on how many files a clipboard offer lists.
+///
+/// The offer is a single frame ([`crate::proto::MAX_FRAME_BYTES`]). Listing a whole
+/// disk would exceed that and drop the connection; files themselves still stream
+/// without a size limit.
+pub const MAX_CLIPBOARD_FILES: usize = 4_096;
+
 /// Payload kinds that can cross between machines.
 ///
 /// Ordered by descending fidelity: when a target can accept several of the offered
 /// formats, the richest one wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ClipboardFormat {
-    /// File or directory references. Highest fidelity and the only format whose payload
-    /// is streamed rather than sent inline.
+    /// File or directory references. Highest fidelity; the only format that streams
+    /// instead of travelling inline in one frame.
     Files,
     /// PNG-encoded bitmap. PNG is the interchange format because both Windows DIB and
     /// macOS TIFF convert to it losslessly.

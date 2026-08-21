@@ -18,7 +18,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSString, NSURL};
 use skm_core::clipboard::{
     html_to_plain, normalize_plain_text, ClipboardFormat, ClipboardOffer, ClipboardPayload,
-    FileEntry,
+    FileEntry, MAX_CLIPBOARD_FILES,
 };
 use skm_core::screen::ScreenId;
 use std::path::{Path, PathBuf};
@@ -136,6 +136,9 @@ impl MacClipboard {
 }
 
 fn collect_entries(path: &Path, base: &Path, out: &mut Vec<FileEntry>) {
+    if out.len() >= MAX_CLIPBOARD_FILES {
+        return;
+    }
     let Ok(meta) = std::fs::metadata(path) else {
         // A path that disappeared between copy and paste is skipped rather than
         // aborting the whole selection.
@@ -180,13 +183,23 @@ fn collect_entries(path: &Path, base: &Path, out: &mut Vec<FileEntry>) {
 }
 
 impl ClipboardBackend for MacClipboard {
-    fn current_offer(&mut self, seq: u64) -> Result<Option<ClipboardOffer>> {
+    fn current_offer(&mut self, seq: u64, include_files: bool) -> Result<Option<ClipboardOffer>> {
         let mut offer = ClipboardOffer::new(seq, self.screen.clone());
 
-        let files = self.read_urls();
+        let files = if include_files {
+            self.read_urls()
+        } else {
+            Vec::new()
+        };
         if !files.is_empty() {
             let entries = Self::expand_selection(&files);
             if !entries.is_empty() {
+                if entries.len() >= MAX_CLIPBOARD_FILES {
+                    tracing::warn!(
+                        listed = entries.len(),
+                        "clipboard file list was truncated; copy fewer items at once"
+                    );
+                }
                 offer.total_bytes = entries.iter().map(|f| f.size).sum();
                 offer.files = entries;
                 offer.formats.push(ClipboardFormat::Files);

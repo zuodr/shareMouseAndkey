@@ -7,6 +7,7 @@ mod clipboard_sync;
 mod config;
 mod gui;
 mod instance;
+mod live;
 mod logbuf;
 mod pairing;
 mod server;
@@ -197,19 +198,15 @@ fn unpair(name: &str) -> anyhow::Result<()> {
 }
 
 fn init_logging(verbosity: u8) {
-    let level = match verbosity {
-        0 => "skm_app=info,skm_net=warn,skm_platform=warn",
-        1 => "skm_app=debug,skm_net=debug,skm_platform=debug",
+    let directive = match verbosity {
+        0 => crate::live::LogLevel::Normal.filter(),
+        1 => crate::live::LogLevel::Verbose.filter(),
         _ => "trace",
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| level.into()),
-        )
-        .with_writer(logbuf::LogWriter)
-        .with_target(false)
-        .with_ansi(false)
-        .init();
+    crate::logbuf::init(
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| directive.into()),
+    );
 }
 
 /// Appends the default port when the user gave only a host.

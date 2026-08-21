@@ -25,6 +25,12 @@ const CLIPBOARD_POLL: std::time::Duration = std::time::Duration::from_millis(250
 /// reboot - so losing the link is routine rather than fatal.
 const RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
 
+enum ClientTick {
+    Incoming(Result<Message, skm_net::Error>),
+    Pump,
+    Poll,
+}
+
 pub async fn run(args: ClientArgs) -> anyhow::Result<()> {
     let (_keep_alive, stop) = crate::stop::channel();
     run_with_stop(args, stop).await
@@ -193,13 +199,18 @@ async fn connect_and_serve(
     let mut injector = skm_platform::new_injector().context("preparing input injection")?;
     let clipboard = skm_platform::new_clipboard(screen.clone()).context("opening clipboard")?;
     let mut session = ClipboardSession::new(clipboard, download_dir.to_path_buf()).await?;
+    skm_platform::prevent_system_idle_sleep(true);
 
     // Outbound queue, so clipboard replies and file chunks never block the read loop.
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
-            if writer.write_message(&msg).await.is_err() {
-                break;
+            match writer.write_message(&msg).await {
+                Ok(()) => {}
+                Err(skm_net::Error::FrameTooLarge { len, max }) => {
+                    tracing::warn!(len, max, "dropped an oversized outbound frame");
+                }
+                Err(_) => break,
             }
         }
     });
@@ -208,30 +219,32 @@ async fn connect_and_serve(
     let result = loop {
         tokio::select! {
             biased;
-
             _ = crate::stop::until_set(&mut stop) => break Ok(()),
-
-            _ = std::future::ready(()), if session.has_outgoing() => {
-                for msg in session.pump_outgoing().await? {
-                    let _ = out_tx.send(msg);
+            tick = async {
+                tokio::select! {
+                    incoming = reader.read_message() => ClientTick::Incoming(incoming),
+                    _ = std::future::ready(()), if session.has_outgoing() => ClientTick::Pump,
+                    _ = poll.tick() => ClientTick::Poll,
                 }
-            }
-
-            incoming = reader.read_message() => {
-                match incoming {
-                    Ok(msg) => {
+            } => {
+                match tick {
+                    ClientTick::Incoming(Ok(msg)) => {
                         if let Err(e) = apply(msg, &mut injector, &mut session, &out_tx).await {
                             break Err(e);
                         }
                     }
-                    Err(skm_net::Error::PeerClosed) => break Ok(()),
-                    Err(e) => break Err(anyhow::Error::from(e)),
-                }
-            }
-
-            _ = poll.tick() => {
-                if let Some(announcement) = session.poll_local().await? {
-                    let _ = out_tx.send(announcement);
+                    ClientTick::Incoming(Err(skm_net::Error::PeerClosed)) => break Ok(()),
+                    ClientTick::Incoming(Err(e)) => break Err(anyhow::Error::from(e)),
+                    ClientTick::Pump => {
+                        for msg in session.pump_outgoing().await? {
+                            let _ = out_tx.send(msg);
+                        }
+                    }
+                    ClientTick::Poll => {
+                        for msg in session.poll_local().await? {
+                            let _ = out_tx.send(msg);
+                        }
+                    }
                 }
             }
         }
@@ -239,6 +252,8 @@ async fn connect_and_serve(
 
     // Whatever went wrong, nothing may be left held down on this machine.
     let _ = injector.release_all();
+    skm_platform::prevent_display_idle_sleep(false);
+    skm_platform::prevent_system_idle_sleep(false);
     writer_task.abort();
     result
 }
@@ -259,12 +274,18 @@ async fn apply(
         }
         Message::Enter { x, y, .. } => {
             let _ = injector.release_all();
+            skm_platform::wake_display();
+            skm_platform::prevent_display_idle_sleep(true);
             injector.warp_cursor(x, y)?;
             tracing::debug!(x, y, "pointer entered this screen");
         }
-        Message::Leave | Message::ReleaseAll => {
+        Message::Leave => {
+            skm_platform::prevent_display_idle_sleep(false);
             let _ = injector.release_all();
             tracing::debug!("pointer left this screen");
+        }
+        Message::ReleaseAll => {
+            let _ = injector.release_all();
         }
         Message::Ping { nonce } => {
             let _ = out.send(Message::Pong { nonce });

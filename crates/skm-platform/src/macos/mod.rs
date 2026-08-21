@@ -9,6 +9,7 @@
 
 pub mod capture;
 pub mod clipboard;
+pub mod idle;
 pub mod inject;
 pub mod keymap;
 

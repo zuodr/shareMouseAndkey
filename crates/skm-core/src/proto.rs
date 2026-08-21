@@ -18,6 +18,10 @@ pub const PROTOCOL_VERSION: u16 = 1;
 /// force us to allocate; file payloads are chunked well below this.
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
+/// Inline clipboard (text / HTML / image) must fit in one frame, with room for
+/// postcard wrapping. Files are not subject to this: they stream in [`FILE_CHUNK_BYTES`].
+pub const MAX_INLINE_PAYLOAD_BYTES: usize = MAX_FRAME_BYTES - 512 * 1024;
+
 /// Bytes per file chunk. Sized to stay comfortably inside a single TCP window while
 /// keeping per-chunk overhead negligible.
 pub const FILE_CHUNK_BYTES: usize = 256 * 1024;

@@ -28,6 +28,15 @@ use tokio::sync::mpsc;
 /// is below the threshold where a user notices a delay between copying and pasting.
 const CLIPBOARD_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
+enum ServerTick {
+    Pump,
+    Accept(std::io::Result<(TcpStream, std::net::SocketAddr)>),
+    Register(Registration),
+    Capture(CaptureEvent),
+    Inbound((ScreenId, Message)),
+    Poll,
+}
+
 /// A connected client screen.
 struct ClientHandle {
     tx: mpsc::UnboundedSender<Message>,
@@ -132,6 +141,8 @@ pub async fn run_with_stop(
         listen = args.listen,
     ));
     crate::logbuf::note("对面连上后窗口会提示。把鼠标推到屏幕边缘并顶住约半秒即可穿梭。");
+    skm_platform::prevent_system_idle_sleep(true);
+    skm_platform::prevent_display_idle_sleep(true);
 
     let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel::<(ScreenId, Message)>();
     let (register_tx, mut register_rx) = mpsc::unbounded_channel::<Registration>();
@@ -141,7 +152,8 @@ pub async fn run_with_stop(
     loop {
         tokio::select! {
             // Pause must be first: a busy mouse hook would otherwise starve the stop
-            // flag forever under `biased`.
+            // flag forever under `biased`. File pumping lives in the inner fair
+            // select so it cannot starve the mouse either.
             biased;
 
             _ = crate::stop::until_set(&mut stop) => {
@@ -150,79 +162,92 @@ pub async fn run_with_stop(
                 break;
             }
 
-            _ = std::future::ready(()), if session.has_outgoing() => {
-                let msgs = session.pump_outgoing().await?;
-                broadcast(&clients, msgs);
-            }
-
-            accepted = listener.accept() => {
-                let (stream, addr) = accepted.context("accepting a client")?;
-                let inbound = inbound_tx.clone();
-                let register = register_tx.clone();
-                let server_screen = local.clone();
-                let acceptor = acceptor.clone();
-                let tls = Arc::clone(&tls);
-                let store = Arc::clone(&store);
-                let pair_mode = args.pair;
-                tokio::spawn(async move {
-                    if let Err(e) = handshake(
-                        stream, addr, server_screen, default_mapping, inbound, register,
-                        acceptor, tls, store, pair_mode,
-                    ).await {
-                        tracing::warn!(%addr, error = %e, "client handshake failed");
-                    }
-                });
-            }
-
-            Some(reg) = register_rx.recv() => {
-                tracing::info!(
-                    screen = %reg.screen,
-                    width = reg.geometry.width,
-                    height = reg.geometry.height,
-                    "client joined"
-                );
-                crate::logbuf::note(&format!(
-                    "已连接 {}（{}x{}）。现在可以把鼠标推出屏幕边缘。",
-                    reg.screen, reg.geometry.width, reg.geometry.height
-                ));
-                engine.register_screen(reg.screen.clone(), reg.geometry);
-                clients.insert(reg.screen, reg.handle);
-            }
-
-            Some(event) = capture_rx.recv() => {
-                handle_capture(
-                    event, &mut engine, &clients, &mut capture, &mut injector, &local,
-                )?;
-            }
-
-            Some((from, msg)) = inbound_rx.recv() => {
-                if matches!(msg, Message::Refuse(_)) {
-                    tracing::info!(screen = %from, "client disconnected");
-                    clients.remove(&from);
-                    // Recover the pointer if it was on that screen; otherwise it would
-                    // stay on a machine that can no longer be driven.
-                    if let Some(Transition::Switch { entry, .. }) = engine.drop_screen(&from) {
-                        capture.set_intercepting(false)?;
-                        injector.warp_cursor(entry.0, entry.1)?;
-                        tracing::warn!(screen = %from, "pointer recovered to the local screen");
-                    }
-                    continue;
+            tick = async {
+                tokio::select! {
+                    Some(event) = capture_rx.recv() => ServerTick::Capture(event),
+                    _ = std::future::ready(()), if session.has_outgoing() => ServerTick::Pump,
+                    Some(reg) = register_rx.recv() => ServerTick::Register(reg),
+                    Some(pair) = inbound_rx.recv() => ServerTick::Inbound(pair),
+                    accepted = listener.accept() => ServerTick::Accept(accepted),
+                    _ = poll.tick() => ServerTick::Poll,
                 }
-                let replies = session.handle(msg).await?;
-                if let Some(handle) = clients.get(&from) {
-                    for reply in replies {
-                        let _ = handle.tx.send(reply);
+            } => {
+                match tick {
+                    ServerTick::Pump => {
+                        let msgs = session.pump_outgoing().await?;
+                        broadcast(&clients, msgs);
                     }
-                }
-            }
-
-            _ = poll.tick() => {
-                if let Some(announcement) = session.poll_local().await? {
-                    broadcast(&clients, vec![announcement]);
+                    ServerTick::Accept(accepted) => {
+                        let (stream, addr) = accepted.context("accepting a client")?;
+                        let inbound = inbound_tx.clone();
+                        let register = register_tx.clone();
+                        let server_screen = local.clone();
+                        let acceptor = acceptor.clone();
+                        let tls = Arc::clone(&tls);
+                        let store = Arc::clone(&store);
+                        let pair_mode = args.pair;
+                        tokio::spawn(async move {
+                            if let Err(e) = handshake(
+                                stream, addr, server_screen, default_mapping, inbound, register,
+                                acceptor, tls, store, pair_mode,
+                            ).await {
+                                tracing::warn!(%addr, error = %e, "client handshake failed");
+                            }
+                        });
+                    }
+                    ServerTick::Register(reg) => {
+                        tracing::info!(
+                            screen = %reg.screen,
+                            width = reg.geometry.width,
+                            height = reg.geometry.height,
+                            "client joined"
+                        );
+                        crate::logbuf::note(&format!(
+                            "已连接 {}（{}x{}）。现在可以把鼠标推出屏幕边缘。",
+                            reg.screen, reg.geometry.width, reg.geometry.height
+                        ));
+                        engine.register_screen(reg.screen.clone(), reg.geometry);
+                        clients.insert(reg.screen, reg.handle);
+                    }
+                    ServerTick::Capture(event) => {
+                        handle_capture(
+                            event, &mut engine, &clients, &mut capture, &mut injector, &local,
+                        )?;
+                    }
+                    ServerTick::Inbound((from, msg)) => {
+                        if matches!(msg, Message::Refuse(_)) {
+                            tracing::info!(screen = %from, "client disconnected");
+                            clients.remove(&from);
+                            if let Some(Transition::Switch { entry, .. }) = engine.drop_screen(&from)
+                            {
+                                capture.set_intercepting(false)?;
+                                skm_platform::wake_display();
+                                skm_platform::prevent_display_idle_sleep(true);
+                                injector.warp_cursor(entry.0, entry.1)?;
+                                tracing::warn!(
+                                    screen = %from,
+                                    "pointer recovered to the local screen"
+                                );
+                            }
+                            continue;
+                        }
+                        let replies = session.handle(msg).await?;
+                        if let Some(handle) = clients.get(&from) {
+                            for reply in replies {
+                                let _ = handle.tx.send(reply);
+                            }
+                        }
+                    }
+                    ServerTick::Poll => {
+                        let msgs = session.poll_local().await?;
+                        broadcast(&clients, msgs);
+                    }
                 }
             }
         }
     }
+    skm_platform::prevent_display_idle_sleep(false);
+    skm_platform::prevent_system_idle_sleep(false);
     Ok(())
 }
 
@@ -370,9 +395,12 @@ fn apply_transition(
 
             if to_local {
                 capture.set_intercepting(false)?;
+                skm_platform::wake_display();
+                skm_platform::prevent_display_idle_sleep(true);
                 injector.warp_cursor(entry.0, entry.1)?;
                 tracing::debug!("pointer returned to the local screen");
             } else {
+                skm_platform::prevent_display_idle_sleep(false);
                 capture.set_intercepting(true)?;
                 // The engine only hands over to screens it knows are connected,
                 // so a missing handle here would be a bug rather than a machine
@@ -523,9 +551,20 @@ async fn handshake(
     let write_screen = screen.clone();
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
-            if let Err(e) = writer.write_message(&msg).await {
-                tracing::debug!(screen = %write_screen, error = %e, "write failed");
-                break;
+            match writer.write_message(&msg).await {
+                Ok(()) => {}
+                Err(skm_net::Error::FrameTooLarge { len, max }) => {
+                    tracing::warn!(
+                        screen = %write_screen,
+                        len,
+                        max,
+                        "dropped an oversized outbound frame"
+                    );
+                }
+                Err(e) => {
+                    tracing::debug!(screen = %write_screen, error = %e, "write failed");
+                    break;
+                }
             }
         }
     });

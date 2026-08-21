@@ -2,34 +2,113 @@
 
 use crate::config::{config_dir, PeerStore};
 use crate::pairing::{self, PairAsk};
-use crate::settings::{OtherEdge, Role, Settings};
+use crate::settings::{LogPref, OtherEdge, Role, Settings, ThemePref};
 use crate::{ClientArgs, ServerArgs};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Rect,
     Sense, Shadow, Stroke, StrokeKind, Ui, Vec2,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::cell::Cell;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 
-const BG: Color32 = Color32::from_rgb(246, 247, 249);
-const SURFACE: Color32 = Color32::from_rgb(255, 255, 255);
-const SURFACE2: Color32 = Color32::from_rgb(240, 242, 245);
-const BORDER: Color32 = Color32::from_rgb(226, 228, 233);
-const TEXT: Color32 = Color32::from_rgb(22, 24, 28);
-const MUTED: Color32 = Color32::from_rgb(107, 114, 128);
-const ACCENT: Color32 = Color32::from_rgb(37, 99, 235);
-const ACCENT_DIM: Color32 = Color32::from_rgb(235, 242, 255);
-const SUCCESS: Color32 = Color32::from_rgb(5, 150, 105);
-const SUCCESS_DIM: Color32 = Color32::from_rgb(220, 245, 234);
-const DANGER: Color32 = Color32::from_rgb(220, 38, 38);
-const DANGER_DIM: Color32 = Color32::from_rgb(254, 226, 226);
-const WARN: Color32 = Color32::from_rgb(180, 83, 9);
-const WARN_DIM: Color32 = Color32::from_rgb(255, 237, 213);
-const ON_ACCENT: Color32 = Color32::from_rgb(255, 255, 255);
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: Color32,
+    surface: Color32,
+    surface2: Color32,
+    border: Color32,
+    border_subtle: Color32,
+    text: Color32,
+    muted: Color32,
+    submuted: Color32,
+    accent: Color32,
+    accent_hover: Color32,
+    accent_dim: Color32,
+    accent_border: Color32,
+    on_accent: Color32,
+    success: Color32,
+    success_dim: Color32,
+    success_border: Color32,
+    danger: Color32,
+    danger_dim: Color32,
+    danger_border: Color32,
+    warn: Color32,
+    warn_dim: Color32,
+    warn_border: Color32,
+    log_bg: Color32,
+    log_text: Color32,
+}
+
+const LIGHT: Palette = Palette {
+    bg: Color32::from_rgb(248, 250, 252),           // Slate 50
+    surface: Color32::from_rgb(255, 255, 255),      // Pure White card
+    surface2: Color32::from_rgb(241, 245, 249),     // Slate 100
+    border: Color32::from_rgb(226, 232, 240),       // Slate 200
+    border_subtle: Color32::from_rgb(241, 245, 249),
+    text: Color32::from_rgb(15, 23, 42),            // Slate 900
+    muted: Color32::from_rgb(71, 85, 105),          // Slate 600
+    submuted: Color32::from_rgb(148, 163, 184),     // Slate 400
+    accent: Color32::from_rgb(37, 99, 235),         // Blue 600 (Vivid & Professional)
+    accent_hover: Color32::from_rgb(29, 78, 216),   // Blue 700
+    accent_dim: Color32::from_rgb(239, 246, 255),   // Blue 50
+    accent_border: Color32::from_rgb(191, 219, 254),// Blue 200
+    on_accent: Color32::from_rgb(255, 255, 255),
+    success: Color32::from_rgb(16, 185, 129),       // Emerald 500
+    success_dim: Color32::from_rgb(236, 253, 245),  // Emerald 50
+    success_border: Color32::from_rgb(167, 243, 208),
+    danger: Color32::from_rgb(239, 68, 68),         // Red 500
+    danger_dim: Color32::from_rgb(254, 242, 242),   // Red 50
+    danger_border: Color32::from_rgb(254, 202, 202),
+    warn: Color32::from_rgb(217, 119, 6),           // Amber 600
+    warn_dim: Color32::from_rgb(254, 243, 199),     // Amber 50
+    warn_border: Color32::from_rgb(253, 230, 138),
+    log_bg: Color32::from_rgb(241, 245, 249),       // Slate 100 Console
+    log_text: Color32::from_rgb(30, 41, 59),        // Slate 800
+};
+
+const DARK: Palette = Palette {
+    bg: Color32::from_rgb(13, 17, 23),              // Deep Obsidian Slate
+    surface: Color32::from_rgb(22, 27, 34),         // GitHub/Linear Elevated Dark
+    surface2: Color32::from_rgb(30, 36, 46),        // Inset Surface
+    border: Color32::from_rgb(48, 54, 66),          // Subtle Dark Border
+    border_subtle: Color32::from_rgb(35, 41, 52),
+    text: Color32::from_rgb(240, 246, 252),         // Crisp White
+    muted: Color32::from_rgb(148, 163, 184),        // Slate 400
+    submuted: Color32::from_rgb(100, 116, 139),     // Slate 500
+    accent: Color32::from_rgb(56, 139, 253),        // Azure Electric Blue
+    accent_hover: Color32::from_rgb(88, 166, 255),
+    accent_dim: Color32::from_rgb(22, 39, 66),      // Deep Blue Glow
+    accent_border: Color32::from_rgb(38, 79, 142),
+    on_accent: Color32::from_rgb(255, 255, 255),
+    success: Color32::from_rgb(52, 211, 153),       // Emerald 400
+    success_dim: Color32::from_rgb(16, 44, 28),
+    success_border: Color32::from_rgb(35, 94, 53),
+    danger: Color32::from_rgb(248, 113, 113),       // Red 400
+    danger_dim: Color32::from_rgb(60, 20, 24),
+    danger_border: Color32::from_rgb(120, 35, 40),
+    warn: Color32::from_rgb(251, 191, 36),          // Amber 400
+    warn_dim: Color32::from_rgb(52, 36, 12),
+    warn_border: Color32::from_rgb(110, 75, 20),
+    log_bg: Color32::from_rgb(10, 12, 16),          // Deep Dark Console
+    log_text: Color32::from_rgb(201, 209, 217),
+};
+
+thread_local! {
+    static PAL: Cell<Palette> = const { Cell::new(LIGHT) };
+}
+
+fn pal() -> Palette {
+    PAL.with(|c| c.get())
+}
+
+/// 界面按这个逻辑尺寸设计。窗口变大变小时整体等比缩放，而不是只裁切或换行。
+const DESIGN_W: f32 = 780.0;
+const DESIGN_H: f32 = 800.0;
 
 pub fn run() -> anyhow::Result<()> {
     match crate::instance::claim() {
@@ -47,11 +126,9 @@ fn start_window(instance: crate::instance::InstanceGuard) -> anyhow::Result<()> 
     pairing::install_gui_prompt(pair_tx);
 
     let mut viewport = egui::ViewportBuilder::default()
-        // 主机模式下要同时容纳方位选择、多个网卡地址和日志面板，之前的高度
-        // 会把「开始共享」挤到滚动区之外。
-        .with_inner_size([800.0, 800.0])
-        .with_min_inner_size([660.0, 560.0])
-        .with_title("SKM");
+        .with_inner_size([DESIGN_W, DESIGN_H])
+        .with_min_inner_size([320.0, 360.0])
+        .with_title("SKM - 跨设备键鼠无缝共享");
     if let Some(icon) = app_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -67,7 +144,7 @@ fn start_window(instance: crate::instance::InstanceGuard) -> anyhow::Result<()> 
         options,
         Box::new(move |cc| {
             install_cjk_fonts(&cc.egui_ctx);
-            apply_theme(&cc.egui_ctx);
+            apply_theme(&cc.egui_ctx, false);
             Ok(Box::new(SkmGui::new(pair_rx, cc, instance)))
         }),
     )
@@ -95,6 +172,8 @@ struct SkmGui {
     stop_tx: Option<tokio::sync::watch::Sender<bool>>,
     tray: Option<TrayHandle>,
     tray_bridge: Arc<TrayBridge>,
+    last_dark: Option<bool>,
+    last_zoom: f32,
     _instance: crate::instance::InstanceGuard,
 }
 
@@ -136,8 +215,12 @@ impl SkmGui {
             stop_tx: None,
             tray: create_tray(Arc::clone(&tray_bridge), ctx),
             tray_bridge,
+            last_dark: None,
+            last_zoom: 1.0,
             _instance: instance,
         };
+        crate::live::set_share_files(this.settings.share_files);
+        crate::live::set_log_level(this.settings.log_level.into());
         if !skm_platform::has_input_permission() {
             skm_platform::request_input_permission();
         }
@@ -150,12 +233,12 @@ impl SkmGui {
         }
         if !skm_platform::has_input_permission() {
             self.error = Some(
-                "还没有「辅助功能」权限。点「打开系统设置授权」，打开 SKM 的开关，然后点「我已打开开关，重启」。只点 Dock 图标不会换新进程，权限不会生效。".into(),
+                "还没有「辅助功能」权限。请点击「打开系统设置授权」，打开 SKM 的开关后，点「我已打开开关，重启」生效。".into(),
             );
             return;
         }
         if self.settings.role == Role::Client && self.settings.host_ip.trim().is_empty() {
-            self.error = Some("请填写主机的局域网 IP。".into());
+            self.error = Some("请填写主机的局域网 IP 地址。".into());
             return;
         }
 
@@ -163,7 +246,7 @@ impl SkmGui {
         self.error = None;
         self.running = true;
         self.pausing = false;
-        crate::logbuf::note("正在启动…");
+        crate::logbuf::note("正在启动共享服务…");
 
         let (stop_tx, stop_rx) = crate::stop::channel();
         self.stop_tx = Some(stop_tx);
@@ -203,7 +286,7 @@ impl SkmGui {
             return;
         }
         self.pausing = true;
-        crate::logbuf::note("正在暂停…");
+        crate::logbuf::note("正在暂停共享…");
         if let Some(tx) = &self.stop_tx {
             let _ = tx.send(true);
         }
@@ -232,7 +315,7 @@ impl SkmGui {
         }
         self.tray_bridge.hidden.store(true, Ordering::SeqCst);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        crate::logbuf::note("已转入后台。点击托盘图标可唤出窗口，右键可退出。");
+        crate::logbuf::note("已转入系统托盘后台运行。点击托盘图标可唤出窗口，右键可退出。");
     }
 
     fn restore_from_tray(&mut self, ctx: &egui::Context) {
@@ -281,230 +364,383 @@ impl eframe::App for SkmGui {
 
         ctx.request_repaint_after(Duration::from_millis(200));
 
-        egui::TopBottomPanel::bottom("log")
+        let dark = wants_dark(self.settings.theme, ctx);
+        if self.last_dark != Some(dark) {
+            apply_theme(ctx, dark);
+            self.last_dark = Some(dark);
+        }
+
+        self.last_zoom = apply_layout_zoom(ctx, self.last_zoom);
+
+        // ================= Bottom Activity / Log Console =================
+        egui::TopBottomPanel::bottom("activity-log")
             .resizable(true)
-            .min_height(88.0)
-            .default_height(150.0)
+            .min_height(140.0)
+            .default_height(300.0)
             .frame(
                 Frame::new()
-                    .fill(SURFACE)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
-                    .inner_margin(Margin::symmetric(16, 10)),
+                    .fill(pal().surface)
+                    .stroke(Stroke::new(1.0_f32, pal().border))
+                    .inner_margin(Margin::symmetric(12, 8)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    section_label(ui, "日志");
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ghost_link(ui, "配置目录").clicked() {
-                            open_config_dir();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("活动日志")
+                            .size(13.0)
+                            .strong()
+                            .color(pal().text),
+                    );
+                    ui.add_space(8.0);
+
+                    for (pref, label) in [
+                        (LogPref::Quiet, "较少"),
+                        (LogPref::Normal, "标准"),
+                        (LogPref::Verbose, "详细"),
+                    ] {
+                        if segmented_choice(ui, label, self.settings.log_level == pref, true).clicked() {
+                            self.settings.log_level = pref;
+                            crate::live::set_log_level(pref.into());
                         }
-                    });
+                    }
+
+                    ui.add_space(8.0);
+                    if ghost_link(ui, "清空").clicked() {
+                        crate::logbuf::clear();
+                    }
+                    if ghost_link(ui, "配置目录").clicked() {
+                        open_config_dir();
+                    }
                 });
                 ui.add_space(6.0);
                 log_panel(ui);
             });
 
+        // ================= Central Settings & Operations =================
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(BG)
-                    .inner_margin(Margin::symmetric(22, 16)),
+                    .fill(pal().bg)
+                    .inner_margin(Margin::symmetric(16, 14)),
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
+                    .max_width(ui.available_width())
                     .scroll_bar_visibility(
                         egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
                     )
                     .show(ui, |ui| {
-                header(ui, self.running, self.settings.role);
+                        ui.set_max_width(ui.available_width());
+                        // Header Bar
+                        header(ui, self.running, self.pausing, self.settings.role);
+                        ui.add_space(14.0);
 
-                ui.add_space(12.0);
-                section_label(ui, "这台电脑");
-                ui.add_space(6.0);
-                role_picker(ui, &mut self.settings, self.running);
+                        // Card 1: Role Selection
+                        section_header(ui, "运行角色", "选择这台电脑在键鼠共享网络中扮演的角色");
+                        ui.add_space(6.0);
+                        role_picker(ui, &mut self.settings, self.running);
+                        ui.add_space(14.0);
 
-                ui.add_space(12.0);
-                if self.settings.role == Role::Host {
-                    section_label(ui, "把鼠标推出哪一边，到对面电脑");
-                    ui.add_space(6.0);
-                    ui.add_enabled_ui(!self.running, |ui| {
-                        layout_picker(ui, &mut self.settings);
-                    });
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        section_label(ui, "本机地址（填到 Mac 上）");
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ghost_link(ui, "刷新").clicked() {
-                                self.lan_addresses = list_lan_addresses();
-                                // 地址通常不会变，界面看不出差别。没有这条回执，
-                                // 点了就像没反应。
-                                crate::logbuf::note(&format!(
-                                    "已重新检测网络地址，共 {} 个",
-                                    self.lan_addresses.len()
-                                ));
+                        // Card 2: Topology / Connection
+                        if self.settings.role == Role::Host {
+                            section_header(ui, "屏幕方位与网络", "配置对面屏幕相对本机的物理位置与局域网 IP");
+                            ui.add_space(6.0);
+                            card_frame(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new("对面电脑物理位置")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(pal().text),
+                                );
+                                ui.add_space(6.0);
+                                ui.add_enabled_ui(!self.running, |ui| {
+                                    layout_picker(ui, &mut self.settings);
+                                });
+                                ui.add_space(12.0);
+
+                                ui.separator();
+                                ui.add_space(10.0);
+
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("本机局域网 IP 地址（填至客户端）")
+                                            .size(13.0)
+                                            .strong()
+                                            .color(pal().text),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ghost_link(ui, "🔄 刷新网络").clicked() {
+                                            self.lan_addresses = list_lan_addresses();
+                                            crate::logbuf::note(&format!(
+                                                "已重新检测网络地址，共发现 {} 个可用网卡",
+                                                self.lan_addresses.len()
+                                            ));
+                                        }
+                                    });
+                                });
+                                ui.add_space(8.0);
+                                if self.lan_addresses.is_empty() {
+                                    alert(ui, pal().warn, pal().warn_dim, pal().warn_border, "⚠️ 未检测到可用的网络连接，请检查网线或 Wi-Fi 连接。");
+                                } else {
+                                    for addr in &self.lan_addresses {
+                                        ip_row(ui, addr);
+                                        ui.add_space(6.0);
+                                    }
+                                    if self.lan_addresses.len() > 1 {
+                                        ui.label(
+                                            egui::RichText::new("💡 提示：多网卡时，请在对面客户端填入与 Mac 处于同一网段的 IP 地址。")
+                                                .size(12.0)
+                                                .color(pal().muted),
+                                        );
+                                    }
+                                }
+                            });
+                        } else {
+                            section_header(ui, "连接主机", "填写拥有物理键盘鼠标的主机局域网 IP");
+                            ui.add_space(6.0);
+                            card_frame(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new("主机局域网 IP 地址")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(pal().text),
+                                );
+                                ui.add_space(6.0);
+                                ui.add_enabled_ui(!self.running, |ui| {
+                                    framed_field(ui, |ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.settings.host_ip)
+                                                .desired_width(f32::INFINITY)
+                                                .hint_text("例如 192.168.1.100")
+                                                .font(FontId::new(15.0, FontFamily::Monospace)),
+                                        );
+                                    });
+                                });
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new("请在 Windows 主机界面的「本机局域网 IP」中查看并复制。")
+                                        .size(12.0)
+                                        .color(pal().muted),
+                                );
+                            });
+                        }
+                        ui.add_space(14.0);
+
+                        // Card 3: Features & Preferences
+                        section_header(ui, "功能与偏好", "实时可调的传输选项与外观配置");
+                        ui.add_space(6.0);
+                        card_frame(ui, |ui| {
+                            // File transfer toggle
+                            let before = self.settings.share_files;
+                            toggle_row(
+                                ui,
+                                &mut self.settings.share_files,
+                                "📁 剪贴板文件跨端同步",
+                                "支持在电脑间直接复制/粘贴文件与文件夹（实时生效；关闭时仅同步文本与截图）",
+                                true,
+                            );
+                            if before != self.settings.share_files {
+                                crate::live::set_share_files(self.settings.share_files);
+                                crate::logbuf::note(if self.settings.share_files {
+                                    "已开启文件传输。跨端复制文件时将自动同步。"
+                                } else {
+                                    "已关闭文件传输。仅同步文字与截图，文件留在本机。"
+                                });
+                            }
+
+                            ui.separator();
+                            ui.add_space(4.0);
+
+                            // Pairing toggle
+                            ui.add_enabled_ui(!self.running, |ui| {
+                                toggle_row(
+                                    ui,
+                                    &mut self.settings.allow_pair,
+                                    "🔐 允许新设备配对 (首次连接)",
+                                    "首次连接或更换电脑时两端开启；已配对过建议保持关闭",
+                                    !self.running,
+                                );
+                            });
+
+                            ui.separator();
+                            ui.add_space(4.0);
+
+                            // Auto start toggle
+                            toggle_row(
+                                ui,
+                                &mut self.settings.auto_start,
+                                "⚡ 启动后自动开始共享",
+                                "打开程序后无需手动点击，自动进入就绪共享状态",
+                                true,
+                            );
+
+                            ui.separator();
+                            ui.add_space(6.0);
+
+                            // Theme segmented control
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("🎨 界面外观主题")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(pal().text),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    for pref in [ThemePref::Dark, ThemePref::Light, ThemePref::System] {
+                                        if segmented_choice(ui, pref.label(), self.settings.theme == pref, true).clicked() {
+                                            self.settings.theme = pref;
+                                            self.last_dark = None;
+                                        }
+                                        ui.add_space(4.0);
+                                    }
+                                });
+                            });
+                        });
+                        ui.add_space(14.0);
+
+                        // Paired status pill
+                        let peers = self.peers();
+                        if peers.is_empty() {
+                            badge_row(
+                                ui,
+                                "🔒 配对状态",
+                                "尚未与任何设备配对。首次连接请在两端勾选「允许新设备配对」后点开始。",
+                                pal().muted,
+                                pal().surface2,
+                                pal().border,
+                            );
+                        } else {
+                            badge_row(
+                                ui,
+                                "🛡️ 已配对设备",
+                                &format!("{} (TLS 双向证书绑定加密)", peers.join("、")),
+                                pal().success,
+                                pal().success_dim,
+                                pal().success_border,
+                            );
+                        }
+
+                        // Errors & Permission alerts
+                        if let Some(err) = &self.error {
+                            ui.add_space(10.0);
+                            alert(ui, pal().danger, pal().danger_dim, pal().danger_border, err);
+                        }
+                        if !skm_platform::has_input_permission() {
+                            ui.add_space(10.0);
+                            alert(
+                                ui,
+                                pal().warn,
+                                pal().warn_dim,
+                                pal().warn_border,
+                                "⚠️ macOS 还没有「辅助功能」权限。在系统设置打开 SKM 开关后，请务必点击「我已打开开关，重启」生效（只关窗口旧进程仍在）。",
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let gap = ui.spacing().item_spacing.x;
+                                let w = ((ui.available_width() - gap) / 2.0).max(0.0);
+                                if outline_button(ui, "打开系统设置授权", true, w, 46.0).clicked() {
+                                    skm_platform::request_input_permission();
+                                    skm_platform::open_input_permission_settings();
+                                }
+                                if outline_button(ui, "我已打开开关，重启", true, w, 46.0).clicked() {
+                                    crate::instance::relaunch_self();
+                                }
+                            });
+                        }
+
+                        ui.add_space(16.0);
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let has_tray = self.tray.is_some();
+                            let hide_w = 108.0;
+                            let gap = ui.spacing().item_spacing.x;
+                            let main_w = if has_tray {
+                                (ui.available_width() - hide_w - gap).max(160.0)
+                            } else {
+                                ui.available_width().max(0.0)
+                            };
+
+                            if self.running {
+                                let label = if self.pausing { "正在暂停…" } else { "暂停共享" };
+                                if primary_button(ui, label, true, self.pausing, !self.pausing, main_w).clicked() {
+                                    self.pause();
+                                }
+                            } else if primary_button(ui, "开始共享", false, false, true, main_w).clicked() {
+                                self.start();
+                            }
+
+                            if has_tray {
+                                ui.vertical(|ui| {
+                                    ui.add_space(7.0);
+                                    if outline_button(ui, "隐藏后台", true, hide_w, 40.0).clicked() {
+                                        self.hide_to_tray(ui.ctx());
+                                    }
+                                });
                             }
                         });
-                    });
-                    ui.add_space(6.0);
-                    if self.lan_addresses.is_empty() {
-                        alert(ui, WARN, WARN_DIM, "没有检测到可用的网络地址。");
-                    } else {
-                        for addr in &self.lan_addresses {
-                            ip_row(ui, addr);
-                            ui.add_space(6.0);
-                        }
-                        if self.lan_addresses.len() > 1 {
-                            ui.label(
-                                egui::RichText::new(
-                                    "有多个地址时，选与 Mac 处在同一网络的那个；VPN 与虚拟机网卡填了连不通。",
-                                )
-                                .size(12.0)
-                                .color(MUTED),
-                            );
-                        }
-                    }
-                } else {
-                    section_label(ui, "主机地址");
-                    ui.add_space(6.0);
-                    ui.add_enabled_ui(!self.running, |ui| {
-                        framed_field(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.settings.host_ip)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("例如 192.168.1.10")
-                                    .font(FontId::new(16.0, FontFamily::Proportional)),
-                            );
-                        });
-                    });
-                }
 
-                ui.add_space(12.0);
-                ui.add_enabled_ui(!self.running, |ui| {
-                    ui.horizontal(|ui| {
-                        toggle_chip(ui, &mut self.settings.allow_pair, "允许新设备配对");
                         ui.add_space(8.0);
-                        toggle_chip(ui, &mut self.settings.auto_start, "下次自动开始");
-                    });
-                });
-
-                let peers = self.peers();
-                ui.add_space(8.0);
-                if peers.is_empty() {
-                    ui.label(
-                        egui::RichText::new("还没有配对过。两端勾选「允许新设备配对」后点开始。")
-                            .size(12.5)
-                            .color(MUTED),
-                    );
-                } else {
-                    ui.horizontal(|ui| {
-                        status_dot(ui, SUCCESS);
                         ui.label(
-                            egui::RichText::new(format!("已配对  {}", peers.join("、")))
-                                .size(12.5)
-                                .color(MUTED),
+                            egui::RichText::new("键盘映射：Windows Ctrl 在 Mac 端自动映射为 Command (⌘)")
+                                .size(12.0)
+                                .color(pal().submuted),
                         );
-                    });
-                }
 
-                if let Some(err) = &self.error {
-                    ui.add_space(10.0);
-                    alert(ui, DANGER, DANGER_DIM, err);
-                }
-                if !skm_platform::has_input_permission() {
-                    ui.add_space(10.0);
-                    alert(
-                        ui,
-                        WARN,
-                        WARN_DIM,
-                        "macOS 还没有「辅助功能」权限。打开 SKM 的开关后，必须点「我已打开开关，重启」；只关窗口或点 Dock 图标，旧进程还在，系统会继续要授权。",
-                    );
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let w = (ui.available_width() - ui.spacing().item_spacing.x).max(0.0) / 2.0;
-                        if outline_button(ui, "打开系统设置授权", true, w).clicked() {
-                            skm_platform::request_input_permission();
-                            skm_platform::open_input_permission_settings();
-                        }
-                        if outline_button(ui, "我已打开开关，重启", true, w).clicked() {
-                            crate::instance::relaunch_self();
-                        }
-                    });
-                }
+                        ui.add_space(12.0);
 
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    let has_tray = self.tray.is_some();
-                    let gap = ui.spacing().item_spacing.x;
-                    let secondary_w = if has_tray { 132.0 } else { 0.0 };
-                    let main_w = (ui.available_width()
-                        - secondary_w
-                        - if has_tray { gap } else { 0.0 })
-                    .max(140.0);
-
-                    if self.running {
-                        let label = if self.pausing { "正在暂停…" } else { "暂停" };
-                        if outline_button(ui, label, !self.pausing, main_w).clicked() {
-                            self.pause();
-                        }
-                    } else if primary_button(ui, "开始共享", true, main_w).clicked() {
-                        self.start();
-                    }
-
-                    if has_tray
-                        && outline_button(ui, "转入后台", true, secondary_w).clicked()
-                    {
-                        self.hide_to_tray(ui.ctx());
-                    }
-                });
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new("在 Mac 上：Windows 的 Ctrl = Mac 的 Command。")
-                        .size(12.5)
-                        .color(MUTED),
-                );
-                ui.add_space(8.0);
-                egui::CollapsingHeader::new(
-                    egui::RichText::new("Mac 怎么用").color(MUTED).size(13.0),
-                )
-                .id_salt("mac-help")
-                .show(ui, |ui| {
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "1. 把本项目拷到 Mac，在终端执行：bash make-macos-app.sh\n\
-                             2. 脚本会把 SKM.app 装进「应用程序」；若辅助功能列表里已有旧 SKM，先删掉再拖入新的\n\
-                             3. 双击 SKM。点「打开系统设置授权」，只打开「辅助功能」里 SKM 的开关\n\
-                             4. 回到窗口点「我已打开开关，重启」（不要只点 Dock 图标）\n\
-                             5. 角色选「客户端」，填 Windows 的 IP，点「开始共享」。Windows 先点开始",
+                        // Collapsible help & advanced
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new("📖 macOS 客户端使用指南").color(pal().muted).size(13.0),
                         )
-                        .size(13.0)
-                        .color(TEXT),
-                    );
-                });
-                ui.add_space(4.0);
-                ui.add_enabled_ui(!self.running, |ui| {
-                    egui::CollapsingHeader::new(
-                        egui::RichText::new("高级").color(MUTED).size(13.0),
-                    )
-                    .id_salt("advanced")
-                    .show(ui, |ui| {
-                        ui.add_space(6.0);
-                        labeled_edit(ui, "本机名称", &mut self.settings.name);
-                        ui.add_space(8.0);
-                        labeled_edit(ui, "对面名称", &mut self.settings.other_name);
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("端口").size(12.5).color(MUTED));
-                            ui.add_space(8.0);
-                            ui.add(
-                                egui::DragValue::new(&mut self.settings.port)
-                                    .range(1..=65535)
-                                    .prefix(""),
-                            );
+                        .id_salt("mac-help")
+                        .show(ui, |ui| {
+                            ui.add_space(6.0);
+                            card_frame(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "1. 将项目或 SKM.app 部署到 Mac\n\
+                                         2. 首次启动时若弹出权限请求，点击「打开系统设置」，开启「辅助功能」中的 SKM\n\
+                                         3. 授权后点击窗口上的「我已打开开关，重启」\n\
+                                         4. Mac 端角色选择「客户端」，填入 Windows 主机的局域网 IP\n\
+                                         5. Windows 端先点击「开始共享」，Mac 端再点击「开始共享」\n\
+                                         6. 鼠标推至设定的屏幕边缘，即可无缝穿梭操作",
+                                    )
+                                    .size(12.5)
+                                    .color(pal().text),
+                                );
+                            });
                         });
-                    });
-                });
+
+                        ui.add_space(6.0);
+
+                        ui.add_enabled_ui(!self.running, |ui| {
+                            egui::CollapsingHeader::new(
+                                egui::RichText::new("⚙️ 高级网络与设备命名").color(pal().muted).size(13.0),
+                            )
+                            .id_salt("advanced")
+                            .show(ui, |ui| {
+                                ui.add_space(6.0);
+                                card_frame(ui, |ui| {
+                                    labeled_edit(ui, "本机设备标识名", &mut self.settings.name);
+                                    ui.add_space(8.0);
+                                    labeled_edit(ui, "对面设备标识名", &mut self.settings.other_name);
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new("通信端口").size(13.0).color(pal().muted));
+                                        ui.add_space(8.0);
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.settings.port)
+                                                .range(1..=65535)
+                                                .prefix(""),
+                                        );
+                                    });
+                                });
+                            });
+                        });
+
+                        ui.add_space(12.0);
                     });
             });
 
@@ -530,9 +766,9 @@ impl SkmGui {
             egui::Order::Foreground,
             egui::Id::new("pair-dim"),
         ));
-        painter.rect_filled(screen, 0.0, Color32::from_black_alpha(168));
+        painter.rect_filled(screen, 0.0, Color32::from_black_alpha(180));
 
-        egui::Window::new("配对确认")
+        egui::Window::new("配对安全确认")
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
@@ -540,61 +776,64 @@ impl SkmGui {
             .order(egui::Order::Foreground)
             .frame(
                 Frame::new()
-                    .fill(SURFACE)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .fill(pal().surface)
+                    .stroke(Stroke::new(1.0_f32, pal().border))
                     .corner_radius(CornerRadius::same(16))
                     .shadow(Shadow {
-                        offset: [0, 12],
-                        blur: 24,
+                        offset: [0, 16],
+                        blur: 32,
                         spread: 0,
-                        color: Color32::from_black_alpha(120),
+                        color: Color32::from_black_alpha(140),
                     })
                     .inner_margin(Margin::same(24)),
             )
             .show(ctx, |ui| {
-                ui.set_width(340.0);
+                ui.set_max_width((ctx.screen_rect().width() - 48.0).clamp(240.0, 360.0));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("🛡️ 安全配对请求").size(13.0).strong().color(pal().accent));
+                });
+                ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("核对配对码")
-                        .size(13.0)
-                        .color(ACCENT),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(format!("「{label}」想要连接"))
+                    egui::RichText::new(format!("「{label}」请求接入键鼠共享"))
                         .size(18.0)
                         .strong()
-                        .color(TEXT),
+                        .color(pal().text),
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new("两边数字必须完全一致，否则请拒绝。")
-                        .size(13.0)
-                        .color(MUTED),
+                    egui::RichText::new("请核对两台电脑上显示的 6 位配对码是否完全一致。一致后点确认，数字不符请立即拒绝。")
+                        .size(12.5)
+                        .color(pal().muted),
                 );
-                ui.add_space(18.0);
+                ui.add_space(16.0);
+
+                // Pairing Code Display Box
                 Frame::new()
-                    .fill(SURFACE2)
+                    .fill(pal().accent_dim)
+                    .stroke(Stroke::new(1.0_f32, pal().accent_border))
                     .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::symmetric(16, 18))
+                    .inner_margin(Margin::symmetric(16, 16))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.vertical_centered(|ui| {
                             ui.label(
                                 egui::RichText::new(&code)
-                                    .size(40.0)
+                                    .size(38.0)
                                     .strong()
-                                    .color(TEXT)
+                                    .color(pal().accent)
                                     .family(FontFamily::Monospace),
                             );
                         });
                     });
-                ui.add_space(18.0);
-                ui.horizontal(|ui| {
-                    if danger_button(ui, "拒绝", 150.0).clicked() {
+
+                ui.add_space(20.0);
+                ui.horizontal_wrapped(|ui| {
+                    let gap = ui.spacing().item_spacing.x;
+                    let w = ((ui.available_width() - gap) / 2.0).max(0.0);
+                    if danger_button(ui, "拒绝连接", w).clicked() {
                         decision = Some(false);
                     }
-                    ui.add_space(10.0);
-                    if confirm_button(ui, "确认配对", 150.0).clicked() {
+                    if confirm_button(ui, "确认匹配", w).clicked() {
                         decision = Some(true);
                     }
                 });
@@ -604,62 +843,97 @@ impl SkmGui {
             if let Some(ask) = self.pending_pair.take() {
                 let _ = ask.reply.send(ok);
                 crate::logbuf::note(if ok {
-                    "已确认配对"
+                    "已确认配对，两端设备现已建立信任连接。"
                 } else {
-                    "已拒绝配对"
+                    "已拒绝配对连接。"
                 });
             }
         }
     }
 }
 
-fn apply_theme(ctx: &egui::Context) {
+fn apply_layout_zoom(ctx: &egui::Context, last_zoom: f32) -> f32 {
+    let size = ctx.input(|i| i.screen_rect.size());
+    if size.x < 32.0 || size.y < 32.0 {
+        return last_zoom;
+    }
+
+    // screen_rect 已经是逻辑点。当前 zoom 下，把设计稿完整放进窗口：
+    // 下一帧逻辑尺寸 ≈ 设计稿，不会把高 DPI 再乘一遍。
+    let current = ctx.zoom_factor().max(0.05);
+    let fit = (size.x / DESIGN_W).min(size.y / DESIGN_H);
+    let zoom = (current * fit).clamp(0.40, 1.25);
+
+    if (current - zoom).abs() > 0.012 {
+        ctx.set_zoom_factor(zoom);
+        ctx.request_repaint();
+    }
+    zoom
+}
+
+fn wants_dark(pref: ThemePref, ctx: &egui::Context) -> bool {
+    match pref {
+        ThemePref::Dark => true,
+        ThemePref::Light => false,
+        ThemePref::System => match ctx.system_theme() {
+            Some(egui::Theme::Dark) => true,
+            Some(egui::Theme::Light) => false,
+            None => false,
+        },
+    }
+}
+
+fn apply_theme(ctx: &egui::Context, dark: bool) {
+    let p = if dark { DARK } else { LIGHT };
+    PAL.with(|c| c.set(p));
     let mut style = (*ctx.style()).clone();
-    style.visuals.dark_mode = false;
-    style.visuals.override_text_color = Some(TEXT);
-    style.visuals.panel_fill = BG;
-    style.visuals.window_fill = SURFACE;
-    style.visuals.extreme_bg_color = SURFACE2;
-    style.visuals.faint_bg_color = SURFACE2;
-    style.visuals.hyperlink_color = ACCENT;
-    style.visuals.selection.bg_fill = Color32::from_rgb(191, 219, 254);
-    style.visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-    style.visuals.widgets.noninteractive.bg_fill = SURFACE;
-    style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, MUTED);
+    style.visuals.dark_mode = dark;
+    style.visuals.override_text_color = Some(p.text);
+    style.visuals.panel_fill = p.bg;
+    style.visuals.window_fill = p.surface;
+    style.visuals.extreme_bg_color = p.surface2;
+    style.visuals.faint_bg_color = p.surface2;
+    style.visuals.hyperlink_color = p.accent;
+    style.visuals.selection.bg_fill = if dark {
+        Color32::from_rgb(30, 64, 120)
+    } else {
+        Color32::from_rgb(219, 234, 254)
+    };
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, p.accent);
+    style.visuals.widgets.noninteractive.bg_fill = p.surface;
+    style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.muted);
     style.visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
-    style.visuals.widgets.inactive.bg_fill = SURFACE;
-    style.visuals.widgets.inactive.weak_bg_fill = SURFACE2;
-    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    style.visuals.widgets.inactive.bg_fill = p.surface;
+    style.visuals.widgets.inactive.weak_bg_fill = p.surface2;
+    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text);
     style.visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
-    style.visuals.widgets.hovered.bg_fill = ACCENT_DIM;
-    style.visuals.widgets.hovered.weak_bg_fill = ACCENT_DIM;
-    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+    style.visuals.widgets.hovered.bg_fill = p.accent_dim;
+    style.visuals.widgets.hovered.weak_bg_fill = p.accent_dim;
+    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.accent);
     style.visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
-    style.visuals.widgets.active.bg_fill = Color32::from_rgb(219, 234, 254);
+    style.visuals.widgets.active.bg_fill = p.accent_dim;
     style.visuals.widgets.active.corner_radius = CornerRadius::same(8);
     style.visuals.widgets.open.corner_radius = CornerRadius::same(8);
     style.visuals.window_corner_radius = CornerRadius::same(14);
     style.visuals.menu_corner_radius = CornerRadius::same(10);
-    style.visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
+    style.visuals.window_stroke = Stroke::new(1.0_f32, p.border);
     style.visuals.window_shadow = Shadow::NONE;
-    // 不画滚动条：egui 的条会因为裁剪被挪到内容上面，挡住「复制」等按钮。
-    // 鼠标滚轮和拖动仍可滚动。
     style.spacing.scroll = egui::style::ScrollStyle::solid();
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
     style.spacing.button_padding = Vec2::new(12.0, 7.0);
     style.spacing.indent = 12.0;
     style.text_styles.insert(
         egui::TextStyle::Heading,
-        FontId::new(22.0, FontFamily::Proportional),
+        FontId::new(20.0, FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Body,
-        FontId::new(14.5, FontFamily::Proportional),
+        FontId::new(14.0, FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Button,
-        FontId::new(14.5, FontFamily::Proportional),
+        FontId::new(14.0, FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Small,
@@ -672,43 +946,52 @@ fn apply_theme(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
-fn header(ui: &mut Ui, running: bool, role: Role) {
+fn header_pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, border: Color32) {
+    Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).size(11.0).strong().color(fg));
+        });
+}
+
+fn header(ui: &mut Ui, running: bool, pausing: bool, role: Role) {
     ui.horizontal(|ui| {
         draw_mark(ui);
         ui.add_space(10.0);
         ui.vertical(|ui| {
-            ui.add_space(2.0);
-            ui.label(egui::RichText::new("SKM").size(20.0).strong().color(TEXT));
             ui.label(
-                egui::RichText::new("一套键鼠，两台电脑")
-                    .size(12.5)
-                    .color(MUTED),
+                egui::RichText::new("SKM")
+                    .size(20.0)
+                    .strong()
+                    .color(pal().text),
+            );
+            ui.label(
+                egui::RichText::new("跨平台键鼠无缝共享与文件传输")
+                    .size(12.0)
+                    .color(pal().muted),
             );
         });
+
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let (label, fill, fg, dot) = if running {
-                ("运行中", SUCCESS_DIM, SUCCESS, SUCCESS)
+            let (status_text, bg, fg, border) = if running {
+                if pausing {
+                    ("正在暂停", pal().warn_dim, pal().warn, pal().warn_border)
+                } else {
+                    ("正在共享", pal().success_dim, pal().success, pal().success_border)
+                }
             } else {
-                ("未连接", SURFACE2, MUTED, MUTED)
+                ("未连接", pal().surface2, pal().muted, pal().border)
             };
-            Frame::new()
-                .fill(fill)
-                .corner_radius(CornerRadius::same(20))
-                .inner_margin(Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        status_dot(ui, dot);
-                        ui.label(
-                            egui::RichText::new(label).size(12.5).color(fg).strong(),
-                        );
-                    });
-                });
-            ui.add_space(8.0);
-            let role_l = match role {
-                Role::Host => "主机",
+            header_pill(ui, status_text, fg, bg, border);
+            ui.add_space(6.0);
+            let role_label = match role {
+                Role::Host => "主机端",
                 Role::Client => "客户端",
             };
-            ui.label(egui::RichText::new(role_l).size(12.5).color(MUTED));
+            header_pill(ui, role_label, pal().muted, pal().surface, pal().border);
         });
     });
 }
@@ -716,125 +999,257 @@ fn header(ui: &mut Ui, running: bool, role: Role) {
 fn draw_mark(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
     let p = ui.painter();
+
+    // Primary display
     p.rect(
-        Rect::from_min_size(rect.min + Vec2::new(2.0, 6.0), Vec2::new(20.0, 14.0)),
-        CornerRadius::same(3),
-        Color32::from_rgb(42, 64, 130),
-        Stroke::new(1.0_f32, ACCENT),
+        Rect::from_min_size(rect.min + Vec2::new(1.0, 5.0), Vec2::new(18.0, 15.0)),
+        CornerRadius::same(4),
+        pal().accent_dim,
+        Stroke::new(1.5_f32, pal().accent),
         StrokeKind::Inside,
     );
+    // Display base
+    p.rect_filled(
+        Rect::from_min_size(rect.min + Vec2::new(6.0, 21.0), Vec2::new(8.0, 3.0)),
+        CornerRadius::same(1),
+        pal().muted,
+    );
+
+    // Secondary display
     p.rect(
-        Rect::from_min_size(rect.min + Vec2::new(12.0, 14.0), Vec2::new(20.0, 14.0)),
-        CornerRadius::same(3),
-        ACCENT,
-        Stroke::NONE,
+        Rect::from_min_size(rect.min + Vec2::new(16.0, 11.0), Vec2::new(18.0, 15.0)),
+        CornerRadius::same(4),
+        pal().accent,
+        Stroke::new(1.0_f32, pal().on_accent),
         StrokeKind::Inside,
+    );
+    // Display base
+    p.rect_filled(
+        Rect::from_min_size(rect.min + Vec2::new(21.0, 27.0), Vec2::new(8.0, 3.0)),
+        CornerRadius::same(1),
+        pal().accent,
     );
 }
 
-fn section_label(ui: &mut Ui, text: &str) {
-    ui.label(
-        egui::RichText::new(text)
-            .size(11.5)
-            .color(MUTED)
-            .strong(),
-    );
+fn section_header(ui: &mut Ui, title: &str, subtitle: &str) {
+    ui.vertical(|ui| {
+        ui.label(
+            egui::RichText::new(title)
+                .size(13.5)
+                .strong()
+                .color(pal().text),
+        );
+        ui.label(
+            egui::RichText::new(subtitle)
+                .size(12.0)
+                .color(pal().muted),
+        );
+    });
+}
+
+fn card_frame(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(pal().surface)
+        .stroke(Stroke::new(1.0_f32, pal().border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(14))
+        .show(ui, add);
 }
 
 fn role_picker(ui: &mut Ui, settings: &mut Settings, running: bool) {
     ui.add_enabled_ui(!running, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            if compact_choice(ui, "主机 · 键鼠插在这台", settings.role == Role::Host).clicked()
-            {
+        ui.columns(2, |cols| {
+            if role_card(
+                &mut cols[0],
+                "主机端",
+                "键鼠插在本机，推到边缘控制对面",
+                settings.role == Role::Host,
+            ) {
                 settings.apply_role_defaults(Role::Host);
             }
-            ui.add_space(8.0);
-            if compact_choice(ui, "客户端 · 被控制", settings.role == Role::Client).clicked()
-            {
+            if role_card(
+                &mut cols[1],
+                "客户端",
+                "被主机控制，指针移入后在此打字",
+                settings.role == Role::Client,
+            ) {
                 settings.apply_role_defaults(Role::Client);
             }
         });
     });
 }
 
-fn layout_picker(ui: &mut Ui, settings: &mut Settings) {
-    Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0_f32, BORDER))
+fn role_card(ui: &mut Ui, title: &str, subtitle: &str, selected: bool) -> bool {
+    let fill = if selected { pal().accent_dim } else { pal().surface };
+    let stroke = Stroke::new(
+        if selected { 1.5_f32 } else { 1.0_f32 },
+        if selected { pal().accent } else { pal().border },
+    );
+    let title_color = if selected { pal().accent } else { pal().text };
+
+    let resp = Frame::new()
+        .fill(fill)
+        .stroke(stroke)
         .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(12))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(0.0);
+            ui.label(egui::RichText::new(title).size(14.0).strong().color(title_color));
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(subtitle)
+                    .size(11.5)
+                    .color(pal().muted),
+            );
+        })
+        .response
+        .interact(Sense::click());
+
+    resp.clicked()
+}
+
+fn layout_picker(ui: &mut Ui, settings: &mut Settings) {
+    ui.horizontal_wrapped(|ui| {
+        for (edge, name) in [
+            (OtherEdge::Left, "← 左边"),
+            (OtherEdge::Right, "→ 右边 (默认)"),
+            (OtherEdge::Top, "↑ 上边"),
+            (OtherEdge::Bottom, "↓ 下边"),
+        ] {
+            if segmented_choice(ui, name, settings.other_edge == edge, true).clicked() {
+                settings.other_edge = edge;
+            }
+            ui.add_space(6.0);
+        }
+    });
+
+    ui.add_space(8.0);
+
+    // Visual Flow Topology Box
+    Frame::new()
+        .fill(pal().surface2)
+        .stroke(Stroke::new(1.0_f32, pal().border_subtle))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                for (edge, name) in [
-                    (OtherEdge::Left, "左边"),
-                    (OtherEdge::Right, "右边"),
-                    (OtherEdge::Top, "上边"),
-                    (OtherEdge::Bottom, "下边"),
-                ] {
-                    if compact_choice(ui, name, settings.other_edge == edge).clicked() {
-                        settings.other_edge = edge;
-                    }
-                    ui.add_space(6.0);
-                }
+                ui.label(
+                    egui::RichText::new("屏幕拓扑")
+                        .size(12.5)
+                        .strong()
+                        .color(pal().text),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "鼠标推向本机【{}】并顶住约半秒，指针穿梭进入「{}」",
+                        settings.other_edge.label(),
+                        settings.other_name
+                    ))
+                    .size(12.5)
+                    .color(pal().muted),
+                );
             });
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new(format!(
-                    "鼠标从本机{}推出去，进入「{}」",
-                    settings.other_edge.label(),
-                    settings.other_name
-                ))
-                .size(13.0)
-                .color(MUTED),
-            );
         });
 }
 
-fn compact_choice(ui: &mut Ui, text: &str, selected: bool) -> egui::Response {
-    let fill = if selected { ACCENT_DIM } else { SURFACE2 };
-    let stroke = Stroke::new(1.0_f32, if selected { ACCENT } else { BORDER });
-    let fg = if selected { ACCENT } else { TEXT };
+fn segmented_choice(ui: &mut Ui, text: &str, selected: bool, enabled: bool) -> egui::Response {
+    let fill = if selected { pal().accent } else { pal().surface2 };
+    let stroke = Stroke::new(1.0_f32, if selected { pal().accent } else { pal().border });
+    let fg = if selected { pal().on_accent } else { pal().text };
+
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+
     Frame::new()
         .fill(fill)
         .stroke(stroke)
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(12, 7))
+        .inner_margin(Margin::symmetric(12, 6))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(13.5).color(fg));
+            ui.label(egui::RichText::new(text).size(12.5).color(fg).strong());
         })
         .response
-        .interact(Sense::click())
+        .interact(sense)
+}
+
+fn toggle_row(ui: &mut Ui, on: &mut bool, title: &str, desc: &str, enabled: bool) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.set_max_width((ui.available_width() - 76.0).max(80.0));
+            ui.label(egui::RichText::new(title).size(13.0).strong().color(pal().text));
+            ui.label(egui::RichText::new(desc).size(11.5).color(pal().muted));
+        });
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let label = if *on { "已开启" } else { "已关闭" };
+            let fill = if *on { pal().accent } else { pal().surface2 };
+            let fg = if *on { pal().on_accent } else { pal().muted };
+            let stroke = Stroke::new(1.0_f32, if *on { pal().accent } else { pal().border });
+            let sense = if enabled { Sense::click() } else { Sense::hover() };
+            let resp = Frame::new()
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(label).size(11.0).strong().color(fg));
+                })
+                .response
+                .interact(sense);
+
+            if resp.clicked() {
+                *on = !*on;
+            }
+        });
+    });
+}
+
+fn badge_row(ui: &mut Ui, title: &str, content: &str, fg: Color32, bg: Color32, border: Color32) {
+    Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(title).size(12.5).strong().color(fg));
+                ui.label(egui::RichText::new(content).size(12.5).color(pal().text));
+            });
+        });
 }
 
 fn ip_row(ui: &mut Ui, addr: &LanAddress) {
     Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(12, 8))
+        .fill(pal().surface2)
+        .stroke(Stroke::new(1.0_f32, pal().border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 7))
         .show(ui, |ui| {
-            // 一律用 label 直接排，不要嵌套 with_layout：被嵌套的布局会去分配
-            // available_width / available_height，在滚动区里那就是「剩下的全部
-            // 空间」，于是第一行把整块区域吃光。label 只占自身内容的大小。
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(&addr.ip)
-                        .size(15.0)
+                        .size(14.5)
                         .family(FontFamily::Monospace)
-                        .color(TEXT),
+                        .strong()
+                        .color(pal().text),
                 );
                 ui.add_space(8.0);
-                // 网卡名是用户区分真实网络与虚拟网卡的唯一线索。
-                ui.label(
-                    egui::RichText::new(&addr.interface)
-                        .size(12.0)
-                        .color(MUTED),
-                );
-                // 右对齐只包住按钮本身，高度由按钮决定。
+                Frame::new()
+                    .fill(pal().surface)
+                    .stroke(Stroke::new(1.0_f32, pal().border))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(&addr.interface)
+                                .size(11.0)
+                                .color(pal().muted),
+                        );
+                    });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if small_button(ui, "复制").clicked() {
                         ui.ctx().copy_text(addr.ip.clone());
-                        crate::logbuf::note(&format!("已复制地址 {}", addr.ip));
+                        crate::logbuf::note(&format!("已复制地址: {}", addr.ip));
                     }
                 });
             });
@@ -843,56 +1258,38 @@ fn ip_row(ui: &mut Ui, addr: &LanAddress) {
 
 fn framed_field(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(12, 10))
+        .fill(pal().surface2)
+        .stroke(Stroke::new(1.0_f32, pal().border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 9))
         .show(ui, add);
 }
 
 fn labeled_edit(ui: &mut Ui, label: &str, value: &mut String) {
-    ui.label(egui::RichText::new(label).size(12.5).color(MUTED));
-    ui.add_space(4.0);
+    ui.label(egui::RichText::new(label).size(12.5).color(pal().muted));
+    ui.add_space(3.0);
     framed_field(ui, |ui| {
         ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
     });
 }
 
-fn toggle_chip(ui: &mut Ui, on: &mut bool, label: &str) {
-    let fill = if *on { ACCENT_DIM } else { SURFACE };
-    let stroke = Stroke::new(1.0_f32, if *on { ACCENT } else { BORDER });
-    let fg = if *on { ACCENT } else { MUTED };
-    let response = Frame::new()
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(20))
-        .inner_margin(Margin::symmetric(12, 6))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(label).size(12.5).color(fg));
-        })
-        .response
-        .interact(Sense::click());
-    if response.clicked() {
-        *on = !*on;
-    }
-}
-
-fn alert(ui: &mut Ui, fg: Color32, bg: Color32, text: &str) {
+fn alert(ui: &mut Ui, fg: Color32, bg: Color32, border: Color32, text: &str) {
     Frame::new()
         .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(10))
+        .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(13.0).color(fg));
+            ui.label(egui::RichText::new(text).size(12.5).color(fg));
         });
 }
 
 fn log_panel(ui: &mut Ui) {
     let log = crate::logbuf::snapshot();
-    let height = ui.available_height().max(72.0);
+    let height = ui.available_height().max(120.0);
     Frame::new()
-        .fill(SURFACE2)
-        .stroke(Stroke::new(1.0_f32, BORDER))
+        .fill(pal().log_bg)
+        .stroke(Stroke::new(1.0_f32, pal().border))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
@@ -907,13 +1304,13 @@ fn log_panel(ui: &mut Ui) {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(if log.is_empty() {
-                                "等待开始…".into()
+                                "等待服务启动…".into()
                             } else {
                                 log
                             })
-                            .size(13.0)
-                            .color(TEXT)
-                            .family(FontFamily::Proportional),
+                            .size(12.0)
+                            .color(pal().log_text)
+                            .family(FontFamily::Monospace),
                         )
                         .wrap(),
                     );
@@ -921,33 +1318,49 @@ fn log_panel(ui: &mut Ui) {
         });
 }
 
-/// 主按钮。宽度由调用方给出。
-///
-/// 不用 `available_width`：那是「本行剩余全部宽度」，两个按钮并排时先画的会把
-/// 后面的挤没，文字被裁掉。
-fn primary_button(ui: &mut Ui, text: &str, enabled: bool, width: f32) -> egui::Response {
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(width, 46.0), sense);
+fn primary_button(
+    ui: &mut Ui,
+    text: &str,
+    running: bool,
+    pausing: bool,
+    enabled: bool,
+    width: f32,
+) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(width, 54.0), sense);
     let hovered = enabled && response.hovered();
+
     let fill = if !enabled {
-        SURFACE2
+        pal().surface2
+    } else if running {
+        if pausing {
+            pal().warn_dim
+        } else if hovered {
+            pal().warn
+        } else {
+            pal().warn
+        }
     } else if hovered {
-        Color32::from_rgb(29, 78, 216)
+        pal().accent_hover
     } else {
-        ACCENT
+        pal().accent
     };
-    let fg = if enabled { ON_ACCENT } else { MUTED };
+
+    let fg = if !enabled {
+        pal().muted
+    } else if running && pausing {
+        pal().warn
+    } else {
+        pal().on_accent
+    };
+
     ui.painter()
         .rect_filled(rect, CornerRadius::same(12), fill);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         text,
-        FontId::new(16.0, FontFamily::Proportional),
+        FontId::new(17.0, FontFamily::Proportional),
         fg,
     );
     if enabled && hovered {
@@ -956,25 +1369,21 @@ fn primary_button(ui: &mut Ui, text: &str, enabled: bool, width: f32) -> egui::R
     response
 }
 
-/// 次要按钮。宽度由调用方给出，理由同 [`primary_button`]。
-fn outline_button(ui: &mut Ui, text: &str, enabled: bool, width: f32) -> egui::Response {
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(width, 46.0), sense);
+fn outline_button(ui: &mut Ui, text: &str, enabled: bool, width: f32, height: f32) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(width, height), sense);
     let hovered = enabled && response.hovered();
-    let fill = if hovered { ACCENT_DIM } else { SURFACE };
-    let stroke = Stroke::new(1.0_f32, if enabled { ACCENT } else { BORDER });
-    let fg = if enabled { ACCENT } else { MUTED };
+    let fill = if hovered { pal().surface2 } else { pal().surface };
+    let stroke = Stroke::new(1.0_f32, if enabled { pal().border } else { pal().border_subtle });
+    let fg = if enabled { pal().text } else { pal().muted };
+
     ui.painter()
-        .rect(rect, CornerRadius::same(12), fill, stroke, StrokeKind::Inside);
+        .rect(rect, CornerRadius::same(8), fill, stroke, StrokeKind::Inside);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         text,
-        FontId::new(16.0, FontFamily::Proportional),
+        FontId::new(13.0, FontFamily::Proportional),
         fg,
     );
     if enabled && hovered {
@@ -985,36 +1394,36 @@ fn outline_button(ui: &mut Ui, text: &str, enabled: bool, width: f32) -> egui::R
 
 fn small_button(ui: &mut Ui, text: &str) -> egui::Response {
     Frame::new()
-        .fill(SURFACE2)
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 5))
+        .fill(pal().surface)
+        .stroke(Stroke::new(1.0_f32, pal().border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 4))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(12.5).color(TEXT));
+            ui.label(egui::RichText::new(text).size(12.0).strong().color(pal().accent));
         })
         .response
         .interact(Sense::click())
 }
 
 fn ghost_link(ui: &mut Ui, text: &str) -> egui::Response {
-    ui.add(egui::Button::new(egui::RichText::new(text).size(12.5).color(MUTED)).frame(false))
+    ui.add(egui::Button::new(egui::RichText::new(text).size(12.0).color(pal().muted)).frame(false))
 }
 
 fn confirm_button(ui: &mut Ui, text: &str, width: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::click());
     let fill = if response.hovered() {
-        Color32::from_rgb(29, 78, 216)
+        pal().accent_hover
     } else {
-        ACCENT
+        pal().accent
     };
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(10), fill);
+        .rect_filled(rect, CornerRadius::same(8), fill);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         text,
-        FontId::new(15.0, FontFamily::Proportional),
-        ON_ACCENT,
+        FontId::new(14.5, FontFamily::Proportional),
+        pal().on_accent,
     );
     response
 }
@@ -1023,25 +1432,19 @@ fn danger_button(ui: &mut Ui, text: &str, width: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::click());
     ui.painter().rect(
         rect,
-        CornerRadius::same(10),
-        SURFACE2,
-        Stroke::new(1.0_f32, DANGER),
+        CornerRadius::same(8),
+        pal().danger_dim,
+        Stroke::new(1.0_f32, pal().danger),
         StrokeKind::Inside,
     );
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         text,
-        FontId::new(15.0, FontFamily::Proportional),
-        DANGER,
+        FontId::new(14.5, FontFamily::Proportional),
+        pal().danger,
     );
     response
-}
-
-fn status_dot(ui: &mut Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-    ui.painter()
-        .circle_filled(rect.center(), 4.0, color);
 }
 
 fn host_args(settings: &Settings) -> ServerArgs {
@@ -1078,17 +1481,10 @@ fn client_args(settings: &Settings) -> ClientArgs {
 /// 本机的一个可用地址。
 #[derive(Clone)]
 struct LanAddress {
-    /// 网卡的名称。列出来是为了让用户认出哪个是自己真正在用的网络 ——
-    /// 单看 IP 分不出「以太网」和 VPN 虚拟网卡。
     interface: String,
     ip: String,
 }
 
-/// 列出本机所有可用于局域网连接的 IPv4 地址。
-///
-/// 不能只取一个：早先的做法是用 UDP 连一个外网地址、回读本地端点，那拿到的是
-/// *路由表选中* 的网卡。装了 VPN 或虚拟机时，被选中的往往是虚拟网卡，填到对面
-/// 机器上根本连不通。真实网卡是哪张只有用户知道，所以全列出来由他挑。
 fn list_lan_addresses() -> Vec<LanAddress> {
     let Ok(interfaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
@@ -1098,14 +1494,12 @@ fn list_lan_addresses() -> Vec<LanAddress> {
         .into_iter()
         .filter(|i| !i.is_loopback())
         .filter_map(|i| match i.addr {
-            // 只要 IPv4：配对流程与手册都以 IPv4 表述，混入 IPv6 只会让人困惑。
             if_addrs::IfAddr::V4(v4) => Some(LanAddress {
                 interface: i.name,
                 ip: v4.ip.to_string(),
             }),
             if_addrs::IfAddr::V6(_) => None,
         })
-        // 169.254.x.x 是 DHCP 失败后自动分配的，永远连不通。
         .filter(|a| !a.ip.starts_with("169.254."))
         .collect();
 
@@ -1117,21 +1511,16 @@ fn list_lan_addresses() -> Vec<LanAddress> {
     out
 }
 
-/// 排序权重，越小越可能是用户真正的局域网地址。
-///
-/// 只是把最可能的排在最前，不做过滤：三个网段都是合法的私有地址，
-/// 猜错而把正确的那个藏起来，比多列一行糟糕得多。
 fn lan_rank(ip: &str) -> u8 {
     if ip.starts_with("192.168.") {
-        0 // 家庭与办公路由器的默认网段
+        0
     } else if ip.starts_with("10.") {
-        1 // 企业网，也常见于 VPN
+        1
     } else {
-        2 // 172.16-31 多被 Docker、WSL 与虚拟网卡占用
+        2
     }
 }
 
-/// 图标的原始 RGBA 像素，窗口与托盘共用同一份。
 fn icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
     let bytes = include_bytes!("../../../assets/icon.png");
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
@@ -1139,10 +1528,6 @@ fn icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
     Some((img.into_raw(), w, h))
 }
 
-/// 窗口左上角与任务栏显示的图标。
-///
-/// 与编译进可执行文件的那份是两回事：资源里的图标决定文件在资源管理器中的样子，
-/// 这一份决定窗口运行起来的样子，两者都要给。
 fn app_icon() -> Option<egui::IconData> {
     let (rgba, width, height) = icon_rgba()?;
     Some(egui::IconData {
@@ -1164,8 +1549,8 @@ fn create_tray(bridge: Arc<TrayBridge>, ctx: egui::Context) -> Option<TrayHandle
     let icon = tray_icon::Icon::from_rgba(rgba, width, height).ok()?;
 
     let menu = Menu::new();
-    let show = MenuItem::new("显示窗口", true, None);
-    let quit = MenuItem::new("退出", true, None);
+    let show = MenuItem::new("显示主界面", true, None);
+    let quit = MenuItem::new("退出程序", true, None);
     menu.append(&show).ok()?;
     menu.append(&PredefinedMenuItem::separator()).ok()?;
     menu.append(&quit).ok()?;
@@ -1176,7 +1561,7 @@ fn create_tray(bridge: Arc<TrayBridge>, ctx: egui::Context) -> Option<TrayHandle
     let icon = tray_icon::TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
-        .with_tooltip("SKM 共享键鼠")
+        .with_tooltip("SKM - 跨设备键鼠共享")
         .with_icon(icon)
         .build()
         .ok()?;
@@ -1281,10 +1666,11 @@ fn install_cjk_fonts(ctx: &egui::Context) {
 fn load_cjk_font() -> Option<Vec<u8>> {
     #[cfg(windows)]
     const CANDIDATES: &[&str] = &[
-        r"C:\Windows\Fonts\simhei.ttf",
-        r"C:\Windows\Fonts\msyh.ttf",
-        r"C:\Windows\Fonts\simkai.ttf",
         r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\msyh.ttf",
+        r"C:\Windows\Fonts\msyhl.ttc",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\simkai.ttf",
         r"C:\Windows\Fonts\simsun.ttc",
     ];
     #[cfg(target_os = "macos")]
@@ -1311,8 +1697,6 @@ mod tests {
 
     #[test]
     fn ordinary_lan_ranges_sort_ahead_of_virtual_adapters() {
-        // 192.168 是家用与办公路由器的默认网段，最可能是用户真正在用的那个；
-        // 172.16-31 常被 Docker、WSL 与 VPN 占用，排在最后。
         assert!(lan_rank("192.168.1.5") < lan_rank("10.0.0.5"));
         assert!(lan_rank("10.0.0.5") < lan_rank("172.18.0.1"));
     }
@@ -1324,7 +1708,6 @@ mod tests {
             println!("  {:<16} {}", a.ip, a.interface);
         }
 
-        // 回环与 DHCP 失败地址都不该出现，它们对连接毫无用处。
         for a in &addrs {
             assert!(!a.ip.starts_with("127."), "回环地址不应出现: {}", a.ip);
             assert!(!a.ip.starts_with("169.254."), "自动分配地址不应出现: {}", a.ip);

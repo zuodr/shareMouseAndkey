@@ -115,8 +115,11 @@ pub trait InputInjector: Send {
 pub trait ClipboardBackend: Send {
     /// Describes what the clipboard currently holds, without moving any payload.
     ///
+    /// `include_files` is false when the user has turned file sync off, so a copied
+    /// folder is not walked and announced.
+    ///
     /// Returns `None` when the clipboard holds nothing this product can transfer.
-    fn current_offer(&mut self, seq: u64) -> Result<Option<ClipboardOffer>>;
+    fn current_offer(&mut self, seq: u64, include_files: bool) -> Result<Option<ClipboardOffer>>;
 
     /// Reads one inline format. Not valid for [`ClipboardFormat::Files`], which streams.
     fn read(&mut self, format: ClipboardFormat) -> Result<ClipboardPayload>;
@@ -216,6 +219,51 @@ pub fn new_injector() -> Result<Box<dyn InputInjector>> {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         Err(Error::Unsupported("input injection"))
+    }
+}
+
+/// Wake a sleeping display. Injected mouse events do not do this on their own
+/// (especially on macOS), so this is called when the pointer arrives.
+pub fn wake_display() {
+    #[cfg(target_os = "windows")]
+    {
+        windows::idle::wake_display();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::idle::wake_display();
+    }
+}
+
+/// Stop the machine going to sleep while a sharing session is running.
+pub fn prevent_system_idle_sleep(on: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::idle::prevent_system_idle_sleep(on);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::idle::prevent_system_idle_sleep(on);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = on;
+    }
+}
+
+/// Stop the display blanking while the pointer is on this machine.
+pub fn prevent_display_idle_sleep(on: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::idle::prevent_display_idle_sleep(on);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::idle::prevent_display_idle_sleep(on);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = on;
     }
 }
 

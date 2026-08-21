@@ -4,7 +4,7 @@ use super::formats;
 use crate::{ClipboardBackend, Error, Result};
 use skm_core::clipboard::{
     html_to_plain, normalize_plain_text, ClipboardFormat, ClipboardOffer, ClipboardPayload,
-    FileEntry,
+    FileEntry, MAX_CLIPBOARD_FILES,
 };
 use skm_core::screen::ScreenId;
 use std::path::{Path, PathBuf};
@@ -169,6 +169,9 @@ impl WindowsClipboard {
 }
 
 fn collect_entries(path: &Path, base: &Path, out: &mut Vec<FileEntry>) {
+    if out.len() >= MAX_CLIPBOARD_FILES {
+        return;
+    }
     let Ok(meta) = std::fs::metadata(path) else {
         // A path that vanished between copy and paste is skipped rather than aborting
         // the whole transfer.
@@ -211,15 +214,21 @@ fn collect_entries(path: &Path, base: &Path, out: &mut Vec<FileEntry>) {
 }
 
 impl ClipboardBackend for WindowsClipboard {
-    fn current_offer(&mut self, seq: u64) -> Result<Option<ClipboardOffer>> {
+    fn current_offer(&mut self, seq: u64, include_files: bool) -> Result<Option<ClipboardOffer>> {
         let _guard = ClipboardGuard::acquire()?;
         let mut offer = ClipboardOffer::new(seq, self.screen.clone());
 
-        if Self::is_available(CF_HDROP.0 as u32) {
+        if include_files && Self::is_available(CF_HDROP.0 as u32) {
             if let Ok(bytes) = Self::read_bytes(CF_HDROP.0 as u32) {
                 if let Ok(paths) = formats::parse_hdrop(&bytes) {
                     let files = Self::expand_selection(&paths);
                     if !files.is_empty() {
+                        if files.len() >= MAX_CLIPBOARD_FILES {
+                            tracing::warn!(
+                                listed = files.len(),
+                                "clipboard file list was truncated; copy fewer items at once"
+                            );
+                        }
                         offer.total_bytes = files.iter().map(|f| f.size).sum();
                         offer.files = files;
                         offer.formats.push(ClipboardFormat::Files);

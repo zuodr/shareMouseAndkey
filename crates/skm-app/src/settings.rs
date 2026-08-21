@@ -47,6 +47,64 @@ impl Default for OtherEdge {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePref {
+    System,
+    Light,
+    Dark,
+}
+
+impl Default for ThemePref {
+    fn default() -> Self {
+        Self::System
+    }
+}
+
+impl ThemePref {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::Light => "浅色",
+            Self::Dark => "深色",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogPref {
+    Quiet,
+    Normal,
+    Verbose,
+}
+
+impl Default for LogPref {
+    fn default() -> Self {
+        Self::Normal
+    }
+}
+
+impl From<LogPref> for crate::live::LogLevel {
+    fn from(value: LogPref) -> Self {
+        match value {
+            LogPref::Quiet => crate::live::LogLevel::Quiet,
+            LogPref::Normal => crate::live::LogLevel::Normal,
+            LogPref::Verbose => crate::live::LogLevel::Verbose,
+        }
+    }
+}
+
+impl From<crate::live::LogLevel> for LogPref {
+    fn from(value: crate::live::LogLevel) -> Self {
+        match value {
+            crate::live::LogLevel::Quiet => LogPref::Quiet,
+            crate::live::LogLevel::Normal => LogPref::Normal,
+            crate::live::LogLevel::Verbose => LogPref::Verbose,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub role: Role,
@@ -57,6 +115,14 @@ pub struct Settings {
     pub port: u16,
     pub allow_pair: bool,
     pub auto_start: bool,
+    /// When false, copy/paste still syncs text and images, but files stay on this machine.
+    /// Can be flipped while sharing is already running.
+    #[serde(default)]
+    pub share_files: bool,
+    #[serde(default)]
+    pub theme: ThemePref,
+    #[serde(default)]
+    pub log_level: LogPref,
 }
 
 impl Default for Settings {
@@ -75,6 +141,9 @@ impl Default for Settings {
             port: crate::DEFAULT_PORT,
             allow_pair: true,
             auto_start: false,
+            share_files: false,
+            theme: ThemePref::System,
+            log_level: LogPref::Normal,
         }
     }
 }

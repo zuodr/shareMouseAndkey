@@ -2,8 +2,14 @@
 
 use std::io::{self, Write};
 use std::sync::{Mutex, OnceLock};
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::reload;
 
 const MAX: usize = 80_000;
+
+type FilterHandle = reload::Handle<EnvFilter, tracing_subscriber::Registry>;
+
+static FILTER: OnceLock<FilterHandle> = OnceLock::new();
 
 struct LogState {
     text: String,
@@ -72,6 +78,39 @@ fn append_bytes(bytes: &[u8]) {
 
 pub fn snapshot() -> String {
     buf().lock().map(|g| g.text.clone()).unwrap_or_default()
+}
+
+pub fn clear() {
+    if let Ok(mut g) = buf().lock() {
+        g.text.clear();
+        g.leftover.clear();
+    }
+}
+
+/// Installs the tracing subscriber. Call once from `main`.
+pub fn init(filter: EnvFilter) {
+    use tracing_subscriber::{fmt, prelude::*, reload};
+
+    let (layer, handle) = reload::Layer::new(filter);
+    let _ = FILTER.set(handle);
+    tracing_subscriber::registry()
+        .with(layer)
+        .with(
+            fmt::layer()
+                .with_writer(LogWriter)
+                .with_target(false)
+                .with_ansi(false),
+        )
+        .init();
+}
+
+pub fn reload_filter(directive: &str) {
+    let Ok(filter) = EnvFilter::try_new(directive) else {
+        return;
+    };
+    if let Some(handle) = FILTER.get() {
+        let _ = handle.reload(filter);
+    }
 }
 
 /// Print to stderr and the GUI log. Use for short user-facing status lines.

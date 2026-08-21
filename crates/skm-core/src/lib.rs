@@ -15,7 +15,7 @@ pub mod screen;
 
 pub use clipboard::{
     html_to_plain, normalize_plain_text, ClipboardFormat, ClipboardOffer, ClipboardPayload,
-    FileEntry,
+    FileEntry, MAX_CLIPBOARD_FILES,
 };
 pub use event::{InputEvent, MotionAccumulator, MouseButton, WHEEL_DELTA};
 pub use fsm::{SwitchEngine, Transition};
