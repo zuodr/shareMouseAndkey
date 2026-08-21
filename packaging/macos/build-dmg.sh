@@ -11,6 +11,10 @@
 
 set -euo pipefail
 
+# 自动化调用时传 --quiet，跳过完成弹窗与打开 Finder。
+QUIET=0
+[[ "${1:-}" == "--quiet" ]] && QUIET=1
+
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 
@@ -134,11 +138,30 @@ hdiutil create \
 rm -rf "$STAGE"
 
 SIZE=$(du -h "$DMG" | cut -f1)
+DMG_NAME=$(basename "$DMG")
+
 echo
-echo "完成："
-echo "  $DMG  ($SIZE)"
-echo "  $BUNDLE"
+echo "========================================"
+echo "  打包完成"
+echo "========================================"
+echo
+echo "  安装包： $DMG"
+echo "  大小：   $SIZE"
+echo "  版本：   v${VERSION}"
 echo
 echo "分发这个 dmg 即可。同名目录是打包前的 .app，可直接双击验证这次构建。"
 echo "对方打开 dmg 后把 SKM 拖到「应用程序」，"
 echo "首次启动需在「系统设置 → 隐私与安全性」里为 SKM 开启：辅助功能、输入监控。"
+echo
+
+if [[ "$QUIET" -eq 0 ]]; then
+    # 从 Finder 双击运行时终端窗口可能一闪而过，上面这些一个字都看不到，
+    # 所以再给一个不依赖终端的提示，并直接把产物所在位置打开。
+    open -R "$DMG" 2>/dev/null || true
+    osascript -e "display dialog \"打包完成
+
+${DMG_NAME}
+${SIZE}
+
+已在访达中选中该文件。\" buttons {\"好\"} default button 1 with title \"SKM 打包完成\" with icon note" >/dev/null 2>&1 || true
+fi

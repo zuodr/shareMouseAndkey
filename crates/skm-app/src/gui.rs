@@ -344,6 +344,30 @@ impl SkmGui {
             .map(|s| s.names().map(str::to_string).collect())
             .unwrap_or_default()
     }
+
+    fn forget_peer(&mut self, name: &str) {
+        match PeerStore::load(&config_dir()) {
+            Ok(mut store) => {
+                if !store.is_paired(name) {
+                    crate::logbuf::note(&format!("「{name}」本来就没有配对记录。"));
+                    return;
+                }
+                if let Err(e) = store.forget(name) {
+                    self.error = Some(format!("取消配对失败：{e}"));
+                    return;
+                }
+                crate::logbuf::note(&format!(
+                    "已取消与「{name}」的配对。下次连接请两端勾选「允许新设备配对」。"
+                ));
+                if self.peers().is_empty() {
+                    self.settings.allow_pair = true;
+                }
+            }
+            Err(e) => {
+                self.error = Some(format!("读取配对记录失败：{e}"));
+            }
+        }
+    }
 }
 
 impl eframe::App for SkmGui {
@@ -604,21 +628,75 @@ impl eframe::App for SkmGui {
                         if peers.is_empty() {
                             badge_row(
                                 ui,
-                                "🔒 配对状态",
+                                "配对状态",
                                 "尚未与任何设备配对。首次连接请在两端勾选「允许新设备配对」后点开始。",
                                 pal().muted,
                                 pal().surface2,
                                 pal().border,
                             );
                         } else {
-                            badge_row(
-                                ui,
-                                "🛡️ 已配对设备",
-                                &format!("{} (TLS 双向证书绑定加密)", peers.join("、")),
-                                pal().success,
-                                pal().success_dim,
-                                pal().success_border,
-                            );
+                            let mut to_forget: Option<String> = None;
+                            Frame::new()
+                                .fill(pal().success_dim)
+                                .stroke(Stroke::new(1.0_f32, pal().success_border))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        egui::RichText::new("已配对设备")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(pal().success),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("TLS 双向证书绑定。取消后下次连接需重新核对配对码。")
+                                            .size(11.5)
+                                            .color(pal().muted),
+                                    );
+                                    ui.add_space(8.0);
+                                    for name in &peers {
+                                        let is_current = *name == self.settings.other_name;
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(name)
+                                                    .size(14.0)
+                                                    .strong()
+                                                    .color(pal().text),
+                                            );
+                                            if is_current {
+                                                ui.label(
+                                                    egui::RichText::new("当前")
+                                                        .size(11.0)
+                                                        .color(pal().success),
+                                                );
+                                            }
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                ui.add_enabled_ui(!self.running, |ui| {
+                                                    let label = if is_current {
+                                                        "取消当前配对"
+                                                    } else {
+                                                        "取消配对"
+                                                    };
+                                                    if small_danger_button(ui, label).clicked() {
+                                                        to_forget = Some(name.clone());
+                                                    }
+                                                });
+                                            });
+                                        });
+                                    }
+                                    if self.running {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new("请先暂停共享，再取消配对。")
+                                                .size(11.5)
+                                                .color(pal().muted),
+                                        );
+                                    }
+                                });
+                            if let Some(name) = to_forget {
+                                self.forget_peer(&name);
+                            }
                         }
 
                         // Errors & Permission alerts
@@ -1413,6 +1491,20 @@ fn small_button(ui: &mut Ui, text: &str) -> egui::Response {
         })
         .response
         .interact(Sense::click())
+}
+
+fn small_danger_button(ui: &mut Ui, text: &str) -> egui::Response {
+    Frame::new()
+        .fill(pal().danger_dim)
+        .stroke(Stroke::new(1.0_f32, pal().danger_border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).size(12.0).strong().color(pal().danger));
+        })
+        .response
+        .interact(Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn ghost_link(ui: &mut Ui, text: &str) -> egui::Response {

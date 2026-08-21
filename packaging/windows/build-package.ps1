@@ -9,6 +9,11 @@
 # 只用 PowerShell 自带能力，不依赖 Inno Setup、NSIS 之类的第三方打包器 ——
 # 装它们才是分发这个程序最大的障碍。
 
+param(
+    # 自动化调用时加上，跳过完成弹窗、资源管理器与等待按键。
+    [switch]$Quiet
+)
+
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -107,10 +112,30 @@ if (Test-Path $zip) { Remove-Item $zip -Force }
 Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal
 
 $size = [math]::Round((Get-Item $zip).Length / 1MB, 1)
+
 Write-Host ""
-Write-Host "完成：" -ForegroundColor Green
-Write-Host "  $zip  ($size MB)"
-Write-Host "  $stage\"
+Write-Host "========================================" -ForegroundColor Green
+Write-Host "  打包完成" -ForegroundColor Green
+Write-Host "========================================" -ForegroundColor Green
+Write-Host ""
+Write-Host "  安装包：" -NoNewline; Write-Host " $zip" -ForegroundColor White
+Write-Host "  大小：  $size MB"
+Write-Host "  版本：  v$version"
 Write-Host ""
 Write-Host "分发这个 zip 即可。对方解压后双击 SKM.exe 直接用，或运行「安装.ps1」装到系统。" -ForegroundColor Gray
 Write-Host "同名目录是压缩前的暂存内容，可直接双击其中的 SKM.exe 验证这次构建。" -ForegroundColor Gray
+Write-Host ""
+
+if (-not $Quiet) {
+    # 双击 .ps1 运行时，窗口会在脚本结束的瞬间关闭，上面这些一个字都看不到。
+    # 所以除了控制台输出，还要有一个不依赖控制台的提示。
+    Start-Process explorer.exe -ArgumentList "/select,`"$zip`""
+
+    $shell = New-Object -ComObject WScript.Shell
+    $shell.Popup(
+        "打包完成`n`n$name.zip`n$size MB`n`n已在资源管理器中选中该文件。",
+        0, "SKM 打包完成", 64) | Out-Null
+
+    Write-Host "按回车关闭..." -ForegroundColor DarkGray
+    [void][System.Console]::ReadLine()
+}
