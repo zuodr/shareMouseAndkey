@@ -290,7 +290,10 @@ impl eframe::App for SkmGui {
                         ui,
                         WARN,
                         WARN_DIM,
-                        "macOS 还没有授予辅助功能 / 输入监控权限。",
+                        &format!(
+                            "macOS 还没有授予辅助功能 / 输入监控权限。请在「系统设置 → 隐私与安全性」中添加 {}。",
+                            permission_subject()
+                        ),
                     );
                 }
 
@@ -319,10 +322,14 @@ impl eframe::App for SkmGui {
                     ui.label(
                         egui::RichText::new(
                             "1. 把本项目拷到 Mac，在终端执行：cargo build --release\n\
-                             2. 系统设置 → 隐私与安全性 → 辅助功能、输入监控，都勾选「终端」（或 iTerm）\n\
-                             3. 完全退出终端再打开，运行：./target/release/skm-app\n\
-                             4. 角色选「客户端」，主机 IP 填上面显示的地址，点「开始共享」\n\
-                             5. Windows 先点开始，Mac 再点开始。已配对过就不用再勾选配对。",
+                             2. 再执行：bash make-macos-app.sh   （生成可双击的 SKM.app）\n\
+                             3. 系统设置 → 隐私与安全性 → 辅助功能、输入监控，都添加 SKM\n\
+                             4. 双击 SKM.app 启动\n\
+                             5. 角色选「客户端」，主机 IP 填上面显示的地址，点「开始共享」\n\
+                             6. Windows 先点开始，Mac 再点开始。已配对过就不用再勾选配对。\n\
+                             \n\
+                             不打包成 SKM.app 也能跑（直接运行 ./target/release/skm-app），\n\
+                             但那样授权对象是终端，且每次重新编译后权限都会失效。",
                         )
                         .size(13.0)
                         .color(TEXT),
@@ -903,6 +910,29 @@ fn guess_lan_ip() -> Option<String> {
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("8.8.8.8:80").ok()?;
     Some(socket.local_addr().ok()?.ip().to_string())
+}
+
+/// 系统记录输入权限时所针对的对象。
+///
+/// macOS 按「启动这个进程的东西」授予辅助功能与输入监控：双击 .app 时是这个
+/// app 自身，直接运行裸二进制时则是终端。提示错了，用户会把权限授到一个不生效
+/// 的对象上，然后看到程序毫无反应却找不到原因。
+fn permission_subject() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        let bundled = std::env::current_exe()
+            .map(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"))
+            .unwrap_or(false);
+        if bundled {
+            "SKM"
+        } else {
+            "终端（或 iTerm）"
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "本程序"
+    }
 }
 
 fn open_config_dir() {
