@@ -9,7 +9,7 @@ use core_graphics::event::{
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 use skm_core::event::{InputEvent, MouseButton, WHEEL_DELTA};
-use skm_core::keycode::{KeyCode, Modifiers};
+use skm_core::keycode::{key, KeyCode, Modifiers};
 use skm_core::screen::ScreenGeometry;
 use std::collections::HashSet;
 
@@ -235,6 +235,13 @@ impl InputInjector for MacInjector {
             if let Err(e) = self.post_key(code, false, Modifiers::empty()) {
                 tracing::warn!(error = %e, "could not release a held key");
             }
+        }
+
+        // WindowServer can keep modifier flags latched even when we never injected
+        // those keys (a missed key-up, or a reconnect). Empty-flag key-ups reset it,
+        // which is why tapping Win on the host used to "unlock" typing on the Mac.
+        for code in [key::LEFT_CTRL, key::LEFT_META, key::LEFT_ALT, key::LEFT_SHIFT] {
+            let _ = self.post_key(code, false, Modifiers::empty());
         }
 
         let buttons: Vec<MouseButton> = self.held_buttons.iter().copied().collect();

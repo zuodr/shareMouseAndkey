@@ -7,6 +7,10 @@ pub mod idle;
 pub mod inject;
 pub mod keymap;
 
+/// Marker placed in `dwExtraInfo` so our own `SendInput` events can be recognised
+/// by the low-level hooks. Third-party injected keys must not use this value.
+pub(crate) const SKM_INJECT_COOKIE: usize = 0x534B4D31;
+
 pub use capture::WindowsCapture;
 pub use clipboard::WindowsClipboard;
 pub use inject::WindowsInjector;

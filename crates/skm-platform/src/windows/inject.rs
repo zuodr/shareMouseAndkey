@@ -95,7 +95,7 @@ impl WindowsInjector {
                     mouseData: data as u32,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: super::SKM_INJECT_COOKIE,
                 },
             },
         }
@@ -117,7 +117,7 @@ impl WindowsInjector {
                     wScan: scancode,
                     dwFlags: KEYBD_EVENT_FLAGS(flags.0),
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: super::SKM_INJECT_COOKIE,
                 },
             },
         }

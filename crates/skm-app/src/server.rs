@@ -152,8 +152,8 @@ pub async fn run_with_stop(
     loop {
         tokio::select! {
             // Pause must be first: a busy mouse hook would otherwise starve the stop
-            // flag forever under `biased`. File pumping lives in the inner fair
-            // select so it cannot starve the mouse either.
+            // flag forever under `biased`. Capture is first in the inner select so
+            // file pumping cannot delay the moment intercepting starts.
             biased;
 
             _ = crate::stop::until_set(&mut stop) => {
@@ -164,6 +164,7 @@ pub async fn run_with_stop(
 
             tick = async {
                 tokio::select! {
+                    biased;
                     Some(event) = capture_rx.recv() => ServerTick::Capture(event),
                     _ = std::future::ready(()), if session.has_outgoing() => ServerTick::Pump,
                     Some(reg) = register_rx.recv() => ServerTick::Register(reg),

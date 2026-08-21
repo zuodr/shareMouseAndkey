@@ -440,7 +440,7 @@ fn scancode_keyup(scan: u16, extended: bool) -> INPUT {
                 wScan: scan,
                 dwFlags: KEYBD_EVENT_FLAGS(flags.0),
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: super::SKM_INJECT_COOKIE,
             },
         },
     }
@@ -459,7 +459,7 @@ fn scancode_keydown(scan: u16, extended: bool) -> INPUT {
                 wScan: scan,
                 dwFlags: KEYBD_EVENT_FLAGS(flags.0),
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: super::SKM_INJECT_COOKIE,
             },
         },
     }
@@ -468,28 +468,41 @@ fn scancode_keydown(scan: u16, extended: bool) -> INPUT {
 /// Lift Ctrl/Alt/Shift/Win on the host when the pointer leaves, so leftover
 /// modifiers cannot fire Windows shortcuts. A dummy Ctrl tap is sent around a
 /// Win key-up so releasing Win does not open the Start menu.
+///
+/// Win is released *before* Ctrl, and the dummy Ctrl is only injected when left
+/// Ctrl is not already down — otherwise the dummy down would be cancelled by
+/// the real left-Ctrl up in the same batch and Start would still open.
 fn release_held_modifiers() {
-    let win_down = key_is_down(VK_LWIN) || key_is_down(VK_RWIN);
+    let lwin = key_is_down(VK_LWIN);
+    let rwin = key_is_down(VK_RWIN);
+    let lctrl = key_is_down(VK_LCONTROL);
+    let win_down = lwin || rwin;
+    let need_guard = win_down && !lctrl;
+
     let mut inputs: Vec<INPUT> = Vec::new();
-    if win_down {
+    if need_guard {
         inputs.push(scancode_keydown(0x1D, false));
     }
-    let held = [
-        (key_is_down(VK_LCONTROL), 0x1Du16, false),
+    if lwin {
+        inputs.push(scancode_keyup(0x5B, true));
+    }
+    if rwin {
+        inputs.push(scancode_keyup(0x5C, true));
+    }
+    let rest = [
+        (lctrl, 0x1Du16, false),
         (key_is_down(VK_RCONTROL), 0x1D, true),
         (key_is_down(VK_LSHIFT), 0x2A, false),
         (key_is_down(VK_RSHIFT), 0x36, false),
         (key_is_down(VK_LMENU), 0x38, false),
         (key_is_down(VK_RMENU), 0x38, true),
-        (key_is_down(VK_LWIN), 0x5B, true),
-        (key_is_down(VK_RWIN), 0x5C, true),
     ];
-    for (down, scan, ext) in held {
+    for (down, scan, ext) in rest {
         if down {
             inputs.push(scancode_keyup(scan, ext));
         }
     }
-    if win_down {
+    if need_guard {
         inputs.push(scancode_keyup(0x1D, false));
     }
     if inputs.is_empty() {
@@ -623,7 +636,14 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         // SAFETY: for WH_KEYBOARD_LL the OS guarantees a KBDLLHOOKSTRUCT.
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
 
-        if info.flags.0 & LLKHF_INJECTED.0 != 0 {
+        let injected = info.flags.0 & LLKHF_INJECTED.0 != 0;
+        if injected && info.dwExtraInfo == super::SKM_INJECT_COOKIE {
+            // Our own fake key-ups (modifier flush) must reach Windows.
+            return false;
+        }
+
+        let intercepting = ctx.intercepting.load(Ordering::Acquire);
+        if injected && !intercepting {
             return false;
         }
 
@@ -637,7 +657,6 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             return false;
         }
 
-        let intercepting = ctx.intercepting.load(Ordering::Acquire);
         let extended = info.flags.0 & LLKHF_EXTENDED.0 != 0;
         let key = scancode_to_hid(info.scanCode as u16, extended).or_else(|| vk_to_hid(info.vkCode));
         let Some(key) = key else {
