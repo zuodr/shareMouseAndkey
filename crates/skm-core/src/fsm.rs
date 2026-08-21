@@ -14,6 +14,20 @@ use std::collections::{HashMap, HashSet};
 /// single fast flick that overshoots by a few pixels does not trigger a switch.
 pub const DEFAULT_EDGE_RESISTANCE: i32 = 24;
 
+/// 顶住边缘多久就穿过去（毫秒）。
+///
+/// 这是对「攒够事件个数」的兜底。事件到达的速率并不可靠：Windows 会给后台进程
+/// 降频，CPU 繁忙或别的进程抢占也会让钩子事件变稀疏。只按事件计数的话，用户在
+/// 后台推到边上怎么也过不去，把窗口切回前台又立刻正常 —— 判定必须有一条不依赖
+/// 事件频率的通路。
+pub const DEFAULT_EDGE_DWELL_MS: u64 = 180;
+
+/// 两次贴边事件相隔超过这么久，就认为手已经松开，重新计时。
+///
+/// 没有这条，指针停在边缘不动时累积的时间会一直有效，随后任意一次轻碰都会把它
+/// 送到对面。
+const PRESS_IDLE_GAP_MS: u64 = 350;
+
 /// Along-edge motion, in pixels per event, that counts as sliding rather than pushing.
 ///
 /// A real mouse pushing into a bezel still jitters by one or two pixels on the other
@@ -49,6 +63,11 @@ pub struct SwitchEngine {
     overshoot: i32,
     pressing: Option<Edge>,
     resistance: i32,
+    /// 本轮持续顶住边缘的起始时刻。
+    pressing_since_ms: u64,
+    /// 最近一次贴边事件的时刻，用来区分「一直在推」和「停在边上」。
+    last_press_ms: u64,
+    dwell_ms: u64,
     locked: bool,
     /// Screens that currently have a live connection and can accept input.
     ///
@@ -71,6 +90,9 @@ impl SwitchEngine {
             overshoot: 0,
             pressing: None,
             resistance: DEFAULT_EDGE_RESISTANCE,
+            pressing_since_ms: 0,
+            last_press_ms: 0,
+            dwell_ms: DEFAULT_EDGE_DWELL_MS,
             locked: false,
             available: HashSet::new(),
         }
@@ -83,6 +105,12 @@ impl SwitchEngine {
 
     pub fn with_resistance(mut self, pixels: i32) -> Self {
         self.resistance = pixels.max(0);
+        self
+    }
+
+    /// 设置「顶住多久即穿越」的时长。设为 0 表示关闭这条兜底通路。
+    pub fn with_dwell_ms(mut self, millis: u64) -> Self {
+        self.dwell_ms = millis;
         self
     }
 
@@ -209,7 +237,7 @@ impl SwitchEngine {
     ///
     /// Sliding *along* the edge by more than [`ALONG_SLIDE`] pixels in one event is
     /// still ignored, so aiming for a corner button does not hand the pointer over.
-    pub fn on_local_cursor(&mut self, x: i32, y: i32) -> Transition {
+    pub fn on_local_cursor(&mut self, x: i32, y: i32, now_ms: u64) -> Transition {
         if self.is_remote() {
             return Transition::Stay { at: self.cursor };
         }
@@ -232,24 +260,36 @@ impl SwitchEngine {
             Edge::Top | Edge::Bottom => (x - prev.0).abs(),
         };
         if along > ALONG_SLIDE {
-            self.pressing = Some(edge);
-            self.overshoot = 0;
+            // 沿着边缘滑动（比如去够角上的按钮），不是要出去。
+            self.begin_press(edge, now_ms);
             return Transition::Stay { at: self.cursor };
         }
 
         // First contact with this edge: start the press but do not count the arrival
         // itself, so merely touching a border control does not cross.
         if self.pressing != Some(edge) {
-            self.pressing = Some(edge);
-            self.overshoot = 0;
+            self.begin_press(edge, now_ms);
             if edge_at(&geom, prev.0, prev.1) != Some(edge) {
                 return Transition::Stay { at: self.cursor };
             }
         }
 
+        // 事件断档过久说明手停下过，重新计时，避免把两次分开的轻碰接成一次长推。
+        if now_ms.saturating_sub(self.last_press_ms) > PRESS_IDLE_GAP_MS {
+            self.pressing_since_ms = now_ms;
+            self.overshoot = 0;
+        }
+        self.last_press_ms = now_ms;
+
         self.overshoot += self.stall_step();
 
-        if self.overshoot < self.resistance {
+        // 两条通路满足其一即可穿越：
+        //   · 攒够事件 —— 前台满速时先达成，手感和以前一致；
+        //   · 顶够时长 —— 事件被降频压稀时的兜底，这正是后台推不过去的原因。
+        let by_events = self.overshoot >= self.resistance;
+        let by_time = self.dwell_ms > 0
+            && now_ms.saturating_sub(self.pressing_since_ms) >= self.dwell_ms;
+        if !by_events && !by_time {
             return Transition::Stay { at: self.cursor };
         }
 
@@ -278,6 +318,14 @@ impl SwitchEngine {
         }
     }
 
+    /// 开始一轮新的贴边计时。
+    fn begin_press(&mut self, edge: Edge, now_ms: u64) {
+        self.pressing = Some(edge);
+        self.overshoot = 0;
+        self.pressing_since_ms = now_ms;
+        self.last_press_ms = now_ms;
+    }
+
     /// Pressure contributed by one stalled motion event.
     ///
     /// Scaled so roughly six events cross at the default resistance: at typical mouse
@@ -290,6 +338,8 @@ impl SwitchEngine {
     fn reset_edge_pressure(&mut self) {
         self.overshoot = 0;
         self.pressing = None;
+        self.pressing_since_ms = 0;
+        self.last_press_ms = 0;
     }
 
     fn geometry_of(&self, id: &ScreenId) -> ScreenGeometry {
@@ -421,6 +471,27 @@ fn overshoot_amount(geom: &ScreenGeometry, edge: Edge, x: i32, y: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 受控时钟。每次 tick 前进一小步，模拟事件密集到达；`jump` 用来跳过一段
+    /// 时间，模拟事件被降频压稀的情形。
+    struct Clock(u64);
+
+    impl Clock {
+        fn new() -> Self {
+            Self(1_000)
+        }
+        fn tick(&mut self) -> u64 {
+            self.0 += 8;
+            self.0
+        }
+        fn jump(&mut self, millis: u64) -> u64 {
+            self.0 += millis;
+            self.0
+        }
+        fn now(&self) -> u64 {
+            self.0
+        }
+    }
 
     fn two_screen_engine() -> SwitchEngine {
         let win = ScreenId::new("win");
@@ -608,13 +679,14 @@ mod tests {
 
     #[test]
     fn pushing_against_a_local_edge_eventually_crosses() {
+        let mut t = Clock::new();
         let mut e = two_screen_engine();
         e.sync_cursor(1919, 500); // resting on the right edge
 
         // The OS clamps the cursor, so every further push reports the same coordinates.
         let mut crossed = false;
         for _ in 0..12 {
-            if matches!(e.on_local_cursor(1919, 500), Transition::Switch { .. }) {
+            if matches!(e.on_local_cursor(1919, 500, t.tick()), Transition::Switch { .. }) {
                 crossed = true;
                 break;
             }
@@ -625,6 +697,7 @@ mod tests {
 
     #[test]
     fn a_perpendicular_push_with_axis_jitter_still_crosses() {
+        let mut t = Clock::new();
         let mut e = two_screen_engine();
         e.sync_cursor(1919, 500);
 
@@ -633,7 +706,7 @@ mod tests {
         let mut crossed = false;
         for i in 0..12 {
             let y = 500 + (i % 3) - 1; // 499, 500, 501, ...
-            if matches!(e.on_local_cursor(1919, y), Transition::Switch { .. }) {
+            if matches!(e.on_local_cursor(1919, y, t.tick()), Transition::Switch { .. }) {
                 crossed = true;
                 break;
             }
@@ -645,13 +718,83 @@ mod tests {
     }
 
     #[test]
+    fn a_starved_event_stream_still_crosses() {
+        // 这是「后台推不过去、切前台立刻好」的回归测试。系统给后台进程降频后，
+        // 钩子事件被压到每 120ms 才来一个，远远攒不够计数所需的个数 —— 判定必须
+        // 靠时长这条通路兜住。
+        let mut t = Clock::new();
+        let mut e = two_screen_engine();
+        e.sync_cursor(1919, 500);
+        e.on_local_cursor(1919, 500, t.now()); // 先建立贴边状态
+
+        let mut crossed = false;
+        for _ in 0..4 {
+            let now = t.jump(120);
+            if matches!(e.on_local_cursor(1919, 500, now), Transition::Switch { .. }) {
+                crossed = true;
+                break;
+            }
+        }
+
+        assert!(
+            crossed,
+            "事件被降频压稀时，持续顶住边缘仍必须能穿过去"
+        );
+    }
+
+    #[test]
+    fn a_long_pause_at_the_edge_does_not_accumulate() {
+        // 指针停在边上不动时不产生事件。等它很久之后再来一次轻碰，不能因为
+        // 「起始时刻很早」就直接判定成一次长推。
+        let mut t = Clock::new();
+        let mut e = two_screen_engine();
+        e.sync_cursor(1919, 500);
+        e.on_local_cursor(1919, 500, t.now());
+
+        // 手停了 3 秒
+        let after_pause = t.jump(3_000);
+        let outcome = e.on_local_cursor(1919, 500, after_pause);
+
+        assert!(
+            matches!(outcome, Transition::Stay { .. }),
+            "长时间停顿后的第一次事件不该被当成持续推动"
+        );
+        assert!(!e.is_remote());
+    }
+
+    #[test]
+    fn dwell_can_be_disabled() {
+        // 关掉时长通路后，只剩计数通路，稀疏事件就不该穿越 —— 用来确认这条
+        // 兜底确实是新行为的来源，而不是别的地方顺带生效。
+        let win = ScreenId::new("win");
+        let mac = ScreenId::new("mac");
+        let mut layout = ScreenLayout::new();
+        layout.link(win.clone(), Edge::Right, mac.clone());
+        let mut e = SwitchEngine::new(win, ScreenGeometry::new(1920, 1080))
+            .with_layout(layout)
+            .with_resistance(24)
+            .with_dwell_ms(0);
+        e.register_screen(mac, ScreenGeometry::new(1440, 900));
+
+        let mut t = Clock::new();
+        e.sync_cursor(1919, 500);
+        e.on_local_cursor(1919, 500, t.now());
+        for _ in 0..3 {
+            let now = t.jump(120);
+            e.on_local_cursor(1919, 500, now);
+        }
+        assert!(!e.is_remote());
+    }
+
+    #[test]
     fn merely_touching_the_edge_does_not_cross() {
+        let mut t = Clock::new();
         let mut e = two_screen_engine();
         e.sync_cursor(1000, 500);
 
         // Arrive at the edge in one movement, then stop moving entirely.
         assert!(matches!(
-            e.on_local_cursor(1919, 500),
+            e.on_local_cursor(1919, 500, t.tick()),
             Transition::Stay { .. }
         ));
         assert!(!e.is_remote(), "reaching the edge is not itself a request to cross");
@@ -659,6 +802,7 @@ mod tests {
 
     #[test]
     fn sliding_along_an_edge_never_accumulates_pressure() {
+        let mut t = Clock::new();
         let mut e = two_screen_engine();
         e.sync_cursor(1919, 200);
 
@@ -666,7 +810,7 @@ mod tests {
         // steps, as a real swipe to the close button produces. One-pixel steps would
         // be indistinguishable from the jitter of a perpendicular push.
         for y in (200..400).step_by(16) {
-            e.on_local_cursor(1919, y);
+            e.on_local_cursor(1919, y, t.tick());
         }
         assert!(
             !e.is_remote(),
@@ -676,43 +820,47 @@ mod tests {
 
     #[test]
     fn pressure_resets_when_the_pointer_leaves_the_edge() {
+        let mut t = Clock::new();
         let mut e = two_screen_engine();
         e.sync_cursor(1919, 500);
 
-        e.on_local_cursor(1919, 500);
-        e.on_local_cursor(1919, 500);
+        e.on_local_cursor(1919, 500, t.tick());
+        e.on_local_cursor(1919, 500, t.tick());
         // User pulls back into the screen.
-        e.on_local_cursor(1000, 500);
+        e.on_local_cursor(1000, 500, t.tick());
         // And returns to the edge; the earlier pressure must not still be counted.
-        e.on_local_cursor(1919, 500);
+        e.on_local_cursor(1919, 500, t.tick());
         assert!(!e.is_remote());
     }
 
     #[test]
     fn a_stall_in_the_middle_of_the_screen_is_ignored() {
+        let mut t = Clock::new();
         let mut e = two_screen_engine();
         e.sync_cursor(1000, 500);
 
         for _ in 0..50 {
-            e.on_local_cursor(1000, 500);
+            e.on_local_cursor(1000, 500, t.tick());
         }
         assert!(!e.is_remote(), "only edges may hand the pointer over");
     }
 
     #[test]
     fn a_locked_screen_ignores_edge_pushes() {
+        let mut t = Clock::new();
         let mut e = two_screen_engine();
         e.sync_cursor(1919, 500);
         e.set_locked(true);
 
         for _ in 0..30 {
-            e.on_local_cursor(1919, 500);
+            e.on_local_cursor(1919, 500, t.tick());
         }
         assert!(!e.is_remote());
     }
 
     #[test]
     fn an_edge_push_towards_a_disconnected_screen_does_nothing() {
+        let mut t = Clock::new();
         let win = ScreenId::new("win");
         let mac = ScreenId::new("mac");
         let mut layout = ScreenLayout::new();
@@ -725,7 +873,7 @@ mod tests {
         e.sync_cursor(1919, 500);
 
         for _ in 0..30 {
-            e.on_local_cursor(1919, 500);
+            e.on_local_cursor(1919, 500, t.tick());
         }
         assert!(!e.is_remote());
     }

@@ -260,6 +260,16 @@ fn broadcast(clients: &HashMap<ScreenId, ClientHandle>, messages: Vec<Message>) 
     }
 }
 
+/// 自进程启动以来的毫秒数。
+///
+/// 用单调时钟而非墙上时钟：后者会被 NTP 校时或用户改系统时间拨动，那会让一次
+/// 正在进行的边缘推动瞬间「超时」达标，或者永远达不到。
+fn monotonic_ms() -> u64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
 fn log_local_cursor(engine: &SwitchEngine, x: i32, y: i32) {
     static FIRST: AtomicBool = AtomicBool::new(true);
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
@@ -314,7 +324,7 @@ fn handle_capture(
         CaptureEvent::CursorAt { x, y } => {
             log_local_cursor(engine, x, y);
             apply_transition(
-                engine.on_local_cursor(x, y),
+                engine.on_local_cursor(x, y, monotonic_ms()),
                 engine,
                 clients,
                 capture,

@@ -27,6 +27,29 @@ pub struct MacInjector {
     cursor: (i32, i32),
     held_keys: HashSet<KeyCode>,
     held_buttons: HashSet<MouseButton>,
+    /// 上一次按下的按键、时刻与位置，用来合成连击计数。
+    last_click: Option<(MouseButton, std::time::Instant, (i32, i32))>,
+    /// 当前这一串连击的序号：1 单击、2 双击、3 三击。
+    click_count: i64,
+}
+
+/// 位置容差：连击期间手会有轻微位移，超出则视为另起一次点击。
+const CLICK_SLOP: i32 = 4;
+
+/// 双击间隔的兜底值，仅在读不到系统设置时使用（macOS 出厂默认即 0.5 秒）。
+const FALLBACK_DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// 系统设置里的双击间隔。
+///
+/// 读系统值而不是写死：用户把「双击速度」调慢后，写死的阈值会把他有意的双击
+/// 判成两次单击。
+fn double_click_interval() -> std::time::Duration {
+    let seconds = objc2_app_kit::NSEvent::doubleClickInterval();
+    if seconds.is_finite() && seconds > 0.0 {
+        std::time::Duration::from_secs_f64(seconds)
+    } else {
+        FALLBACK_DOUBLE_CLICK
+    }
 }
 
 impl MacInjector {
@@ -42,6 +65,8 @@ impl MacInjector {
             ),
             held_keys: HashSet::new(),
             held_buttons: HashSet::new(),
+            last_click: None,
+            click_count: 0,
         })
     }
 
@@ -123,6 +148,27 @@ impl MacInjector {
         }
     }
 
+    /// 本次按下属于连击中的第几次。
+    ///
+    /// macOS 不靠事件的时间间隔去推断双击，而是直接读事件里的 clickState 字段。
+    /// 真实鼠标由系统填好这个值；合成事件若不显式设置就恒为 1，接收方永远只
+    /// 看到一连串单击 —— 表现就是双击打不开东西。
+    fn next_click_count(&mut self, button: MouseButton) -> i64 {
+        let now = std::time::Instant::now();
+        let pos = self.cursor;
+
+        let continues = self.last_click.is_some_and(|(prev_button, at, prev_pos)| {
+            prev_button == button
+                && now.duration_since(at) <= double_click_interval()
+                && (prev_pos.0 - pos.0).abs() <= CLICK_SLOP
+                && (prev_pos.1 - pos.1).abs() <= CLICK_SLOP
+        });
+
+        self.click_count = if continues { self.click_count + 1 } else { 1 };
+        self.last_click = Some((button, now, pos));
+        self.click_count
+    }
+
     fn post_button(&mut self, button: MouseButton, pressed: bool) -> Result<()> {
         let (event_type, cg_button, number) = Self::button_event(button, pressed);
         let source = Self::source()?;
@@ -133,6 +179,14 @@ impl MacInjector {
         // The button number distinguishes the thumb buttons, which otherwise all arrive
         // as the same "other" button.
         event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, number);
+
+        // 按下时推进连击序号，抬起沿用同一个值：一次点击的按下与抬起必须携带
+        // 相同的 clickState，否则接收方会认为这两半属于不同的点击。
+        if pressed {
+            self.next_click_count(button);
+        }
+        event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, self.click_count.max(1));
+
         event.post(CGEventTapLocation::HID);
 
         if pressed {

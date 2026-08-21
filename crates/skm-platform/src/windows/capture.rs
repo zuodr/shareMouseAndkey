@@ -113,6 +113,7 @@ impl InputCapture for WindowsCapture {
         if self.thread.is_some() {
             return Err(Error::AlreadyRunning);
         }
+        super::disable_background_throttling();
 
         let origin = super::virtual_desktop_origin();
         let centre = self.centre;
@@ -216,6 +217,10 @@ fn hook_thread(
     thread_id: Arc<AtomicU32>,
     ready: std::sync::mpsc::Sender<Result<()>>,
 ) {
+    // 必须赶在装钩子之前：被降频的线程更容易超过 LowLevelHooksTimeout，
+    // 一旦超时系统会静默摘掉钩子，输入共享就此无声停摆。
+    super::protect_input_thread();
+
     // SAFETY: GetCurrentThreadId has no preconditions.
     let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
     thread_id.store(tid, Ordering::Release);
@@ -269,6 +274,9 @@ fn hook_thread(
         while GetMessageW(&mut msg, Some(HWND(std::ptr::null_mut())), 0, 0).as_bool() {
             if msg.message == WM_INPUT {
                 dispatch_raw_mouse(msg.lParam);
+                // 文档要求把 WM_INPUT 交回 DefWindowProc，系统借此回收这条原始
+                // 输入的缓冲。跳过它会让内核侧的队列一直堆积。
+                DefWindowProcW(msg.hwnd, msg.message, msg.wParam, msg.lParam);
                 continue;
             }
             let _ = TranslateMessage(&msg);
