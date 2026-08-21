@@ -283,3 +283,36 @@ pub fn new_clipboard(screen: skm_core::screen::ScreenId) -> Result<Box<dyn Clipb
         Err(Error::Unsupported("clipboard"))
     }
 }
+
+/// 本进程是否有权捕获**所有**窗口的输入。
+///
+/// Windows 上等同于「是否以管理员身份运行」：UIPI 不允许低权限进程的钩子看到
+/// 发往高权限进程的输入，因此以管理员启动的程序（如 Cursor）占据前台时，普通
+/// 权限的本程序会完全收不到鼠标事件。
+///
+/// 其他平台没有这层限制，输入权限由各自的授权机制决定（见
+/// [`has_input_permission`]），故一律返回 `true`。
+pub fn has_full_input_privilege() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_elevated()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
+/// 以管理员身份重启本程序；返回 `true` 表示新实例已启动，调用方应退出自己。
+///
+/// 仅 Windows 有意义，其他平台直接返回 `false`。
+pub fn relaunch_with_full_privilege() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::relaunch_elevated()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}

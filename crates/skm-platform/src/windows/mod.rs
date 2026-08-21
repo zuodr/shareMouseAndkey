@@ -146,3 +146,69 @@ pub(crate) fn protect_input_thread() {
         }
     }
 }
+
+/// 本进程是否以管理员身份运行。
+///
+/// 这决定了输入能否被完整捕获。Windows 的 UIPI 规定：低完整性级别的进程，其
+/// 低级钩子收不到发往更高级别进程的输入。也就是说，只要前台窗口属于一个以
+/// 管理员身份运行的程序（Cursor、以管理员启动的编辑器或终端等），普通权限的
+/// 本程序就一个鼠标事件都拿不到 —— 表现为指针推到边缘毫无反应，切到别的窗口
+/// 又立刻正常。
+pub fn is_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // SAFETY: 查询自身令牌；句柄用完即关。
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut core::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )
+        .is_ok();
+
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+/// 以管理员身份重新启动本程序，成功则返回 `true`，由调用方负责退出当前实例。
+///
+/// 走 `runas` 动词触发 UAC；用户在提示框上点取消会返回错误，此时应当留在原地
+/// 继续以普通权限运行，而不是把自己关掉。
+pub fn relaunch_elevated() -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe = HSTRING::from(exe.as_os_str());
+    let verb = HSTRING::from("runas");
+
+    // SAFETY: 两个字符串在调用期间有效；返回值小于等于 32 表示失败。
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            &verb,
+            &exe,
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    result.0 as isize > 32
+}

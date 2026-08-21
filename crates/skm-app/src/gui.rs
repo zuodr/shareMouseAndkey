@@ -626,7 +626,28 @@ impl eframe::App for SkmGui {
                             ui.add_space(10.0);
                             alert(ui, pal().danger, pal().danger_dim, pal().danger_border, err);
                         }
-                        if !skm_platform::has_input_permission() {
+                        // 权限不足时以用户能看到的现象来说明，而不是抛出 UIPI 这种术语。
+                if !skm_platform::has_full_input_privilege() {
+                    ui.add_space(10.0);
+                    alert(
+                        ui,
+                        pal().warn,
+                        pal().warn_dim,
+                        pal().warn_border,
+                        "⚠️ 当前不是以管理员身份运行。以管理员身份启动的程序（例如 Cursor）切到前台时，鼠标推到边缘会没有反应。这是 Windows 的限制，需要本程序也以管理员身份运行。",
+                    );
+                    ui.add_space(6.0);
+                    if outline_button(ui, "以管理员身份重启", true, 200.0, 46.0).clicked() {
+                        if skm_platform::relaunch_with_full_privilege() {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        } else {
+                            // 用户在 UAC 弹窗上点了取消，留在原地继续用。
+                            crate::logbuf::note("已取消提权，仍以普通权限运行。");
+                        }
+                    }
+                }
+
+                if !skm_platform::has_input_permission() {
                             ui.add_space(10.0);
                             alert(
                                 ui,
