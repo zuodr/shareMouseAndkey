@@ -5,12 +5,14 @@ pub enum Claim {
     AlreadyRunning,
 }
 
-/// Keeps the singleton mutex alive for the life of the process.
+/// Keeps the singleton lock alive for the life of the process.
 pub struct InstanceGuard {
     #[cfg(windows)]
     _mutex: isize,
     #[cfg(windows)]
     restore: isize,
+    #[cfg(unix)]
+    _lock: Option<std::os::unix::net::UnixListener>,
 }
 
 pub fn claim() -> Claim {
@@ -18,7 +20,11 @@ pub fn claim() -> Claim {
     {
         win::claim()
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        unix::claim()
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         Claim::Primary(InstanceGuard {})
     }
@@ -28,12 +34,25 @@ pub fn claim() -> Claim {
 pub fn activate_existing() {
     #[cfg(windows)]
     win::activate_existing();
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").args(["-a", "SKM"]).spawn();
+    }
 }
 
 pub fn alert_already_running() {
     #[cfg(windows)]
     win::alert_already_running();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                r#"display dialog "SKM 已经在运行，已切换到现有窗口。" with title "程序已在运行" buttons {"好"} default button 1"#,
+            ])
+            .status();
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         eprintln!("SKM 已经在运行。");
     }
@@ -75,6 +94,29 @@ pub fn close_window(hwnd_bits: isize) {
     win::close_hwnd(hwnd_bits);
     #[cfg(not(windows))]
     let _ = hwnd_bits;
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::{Claim, InstanceGuard};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    pub fn claim() -> Claim {
+        let dir = crate::config::config_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("gui.lock.sock");
+
+        if UnixStream::connect(&path).is_ok() {
+            return Claim::AlreadyRunning;
+        }
+        let _ = std::fs::remove_file(&path);
+        match UnixListener::bind(&path) {
+            Ok(listener) => Claim::Primary(InstanceGuard {
+                _lock: Some(listener),
+            }),
+            Err(_) => Claim::AlreadyRunning,
+        }
+    }
 }
 
 #[cfg(windows)]
