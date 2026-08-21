@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod client;
+mod first_run;
 mod clipboard_sync;
 mod config;
 mod gui;
@@ -138,7 +139,11 @@ fn main() -> anyhow::Result<()> {
     init_logging(cli.verbose);
 
     match cli.command {
-        None => return gui::run(),
+        None => {
+            // 必须在建窗口之前：搬的是自身所在目录，搬完要重启。
+            first_run::offer_move_to_applications();
+            return gui::run();
+        }
         Some(Command::Peers) => return list_peers(),
         Some(Command::Unpair { name }) => return unpair(&name),
         Some(Command::Server(_) | Command::Client(_)) => {}

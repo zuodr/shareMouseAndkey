@@ -777,19 +777,9 @@ impl SkmGui {
         let code = ask.code.clone();
         let mut decision = None;
 
-        let screen = ctx.screen_rect();
-        let painter = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
-            egui::Id::new("pair-dim"),
-        ));
-        painter.rect_filled(screen, 0.0, Color32::from_black_alpha(180));
-
-        egui::Window::new("配对安全确认")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .order(egui::Order::Foreground)
+        // Modal 自带可拦截点击的背景；原先用 painter 画灰层，只能挡住画面，点下去仍落到后面的控件。
+        egui::Modal::new(egui::Id::new("pair-modal"))
+            .backdrop_color(Color32::from_black_alpha(180))
             .frame(
                 Frame::new()
                     .fill(pal().surface)
@@ -806,7 +796,12 @@ impl SkmGui {
             .show(ctx, |ui| {
                 ui.set_max_width((ctx.screen_rect().width() - 48.0).clamp(240.0, 360.0));
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("🛡️ 安全配对请求").size(13.0).strong().color(pal().accent));
+                    ui.label(
+                        egui::RichText::new("安全配对请求")
+                            .size(13.0)
+                            .strong()
+                            .color(pal().accent),
+                    );
                 });
                 ui.add_space(8.0);
                 ui.label(
@@ -823,7 +818,6 @@ impl SkmGui {
                 );
                 ui.add_space(16.0);
 
-                // Pairing Code Display Box
                 Frame::new()
                     .fill(pal().accent_dim)
                     .stroke(Stroke::new(1.0_f32, pal().accent_border))
