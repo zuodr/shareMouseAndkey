@@ -25,9 +25,17 @@ if [[ "$(uname)" != "Darwin" ]]; then
     exit 1
 fi
 
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "错误：还没有安装 Rust。" >&2
+    echo "打开 https://rustup.rs 按提示安装，装好后重新打开终端再运行本脚本。" >&2
+    exit 1
+fi
+
+echo "==> 编译 release"
+cargo build --release
+
 if [[ ! -f "$BIN_SRC" ]]; then
-    echo "错误：找不到 $BIN_SRC" >&2
-    echo "请先执行：cargo build --release" >&2
+    echo "错误：编译后仍找不到 $BIN_SRC" >&2
     exit 1
 fi
 
