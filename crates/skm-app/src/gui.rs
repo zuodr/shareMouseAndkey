@@ -561,7 +561,7 @@ impl eframe::App for SkmGui {
                                 ui,
                                 &mut self.settings.share_files,
                                 "📁 剪贴板文件跨端同步",
-                                "支持在电脑间直接复制/粘贴文件与文件夹（实时生效；关闭时仅同步文本与截图）",
+                                "复制文件/文件夹到对面（实时生效）。文字和截图始终同步，不必开这个开关。",
                                 true,
                             );
                             if before != self.settings.share_files {

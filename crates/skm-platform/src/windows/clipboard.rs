@@ -11,11 +11,11 @@ use std::path::{Path, PathBuf};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 
 /// How many times to retry `OpenClipboard` before giving up.
 ///
@@ -66,6 +66,11 @@ pub struct WindowsClipboard {
     screen: ScreenId,
     cf_html: u32,
     cf_rtf: u32,
+    /// Chromium, Snipping Tool and Win+Shift+S put raw PNG under this named format.
+    cf_png: u32,
+    /// Explorer file copies list this before `CF_HDROP`.
+    cf_shell_idlist: u32,
+    cf_filename_w: u32,
 }
 
 impl WindowsClipboard {
@@ -74,12 +79,68 @@ impl WindowsClipboard {
             screen,
             cf_html: registered_format("HTML Format"),
             cf_rtf: registered_format("Rich Text Format"),
+            cf_png: registered_format("PNG"),
+            cf_shell_idlist: registered_format("Shell IDList Array"),
+            cf_filename_w: registered_format("FileNameW"),
         }
     }
 
     fn is_available(format: u32) -> bool {
         // SAFETY: takes a format id and returns a status; no preconditions.
         unsafe { IsClipboardFormatAvailable(format).is_ok() }
+    }
+
+    fn is_image_format(&self, fmt: u32) -> bool {
+        fmt == self.cf_png || fmt == CF_DIB.0 as u32 || fmt == CF_DIBV5.0 as u32
+    }
+
+    fn is_file_format(&self, fmt: u32) -> bool {
+        fmt == CF_HDROP.0 as u32 || fmt == self.cf_shell_idlist || fmt == self.cf_filename_w
+    }
+
+    /// First format on the clipboard that we understand. Windows lists the owner's
+    /// preferred representation first, so a screenshot's PNG beats a leftover HDROP,
+    /// and an Explorer file copy beats the thumbnail DIB.
+    fn preferred_kind(&self) -> Option<ClipboardFormat> {
+        // SAFETY: clipboard is already open.
+        let mut fmt = unsafe { EnumClipboardFormats(0) };
+        while fmt != 0 {
+            if self.is_file_format(fmt) {
+                return Some(ClipboardFormat::Files);
+            }
+            if self.is_image_format(fmt) {
+                return Some(ClipboardFormat::Image);
+            }
+            fmt = unsafe { EnumClipboardFormats(fmt) };
+        }
+        None
+    }
+
+    fn has_image(&self) -> bool {
+        Self::is_available(self.cf_png)
+            || Self::is_available(CF_DIB.0 as u32)
+            || Self::is_available(CF_DIBV5.0 as u32)
+    }
+
+    fn read_image_png(&self) -> Result<Vec<u8>> {
+        if Self::is_available(self.cf_png) {
+            if let Ok(bytes) = Self::read_bytes(self.cf_png) {
+                if let Ok(png) = formats::png_bytes_to_png(&bytes) {
+                    return Ok(png);
+                }
+            }
+        }
+        for fmt in [CF_DIB.0 as u32, CF_DIBV5.0 as u32] {
+            if Self::is_available(fmt) {
+                if let Ok(dib) = Self::read_bytes(fmt) {
+                    match formats::dib_to_png(&dib) {
+                        Ok(png) => return Ok(png),
+                        Err(e) => tracing::debug!(error = %e, fmt, "clipboard DIB did not decode"),
+                    }
+                }
+            }
+        }
+        Err(Error::FormatUnavailable("no usable image on the clipboard"))
     }
 
     /// Copies the bytes of a clipboard entry out of the global heap.
@@ -218,7 +279,8 @@ impl ClipboardBackend for WindowsClipboard {
         let _guard = ClipboardGuard::acquire()?;
         let mut offer = ClipboardOffer::new(seq, self.screen.clone());
 
-        if include_files && Self::is_available(CF_HDROP.0 as u32) {
+        let prefers_files = self.preferred_kind() == Some(ClipboardFormat::Files);
+        if include_files && prefers_files && Self::is_available(CF_HDROP.0 as u32) {
             if let Ok(bytes) = Self::read_bytes(CF_HDROP.0 as u32) {
                 if let Ok(paths) = formats::parse_hdrop(&bytes) {
                     let files = Self::expand_selection(&paths);
@@ -236,7 +298,9 @@ impl ClipboardBackend for WindowsClipboard {
                 }
             }
         }
-        if Self::is_available(CF_DIB.0 as u32) {
+        // Screenshots often carry a temp file *and* a PNG. If files are not being
+        // shared, or the clipboard prefers the bitmap, send it as an image.
+        if self.has_image() && !(include_files && prefers_files) {
             offer.formats.push(ClipboardFormat::Image);
         }
         if Self::is_available(self.cf_html) {
@@ -276,10 +340,7 @@ impl ClipboardBackend for WindowsClipboard {
                     String::from_utf8_lossy(&bytes).trim_end_matches('\0').to_string(),
                 ))
             }
-            ClipboardFormat::Image => {
-                let dib = Self::read_bytes(CF_DIB.0 as u32)?;
-                Ok(ClipboardPayload::Image(formats::dib_to_png(&dib)?))
-            }
+            ClipboardFormat::Image => Ok(ClipboardPayload::Image(self.read_image_png()?)),
             ClipboardFormat::Files => Err(Error::Unsupported(
                 "file payloads stream separately rather than being read inline",
             )),
@@ -312,8 +373,9 @@ impl ClipboardBackend for WindowsClipboard {
             }
             ClipboardPayload::Rtf(r) => Self::write_bytes(self.cf_rtf, r.as_bytes()),
             ClipboardPayload::Image(png) => {
-                let dib = formats::png_to_dib(png)?;
-                Self::write_bytes(CF_DIB.0 as u32, &dib)
+                let png_ok = Self::write_bytes(self.cf_png, png);
+                let dib_ok = formats::png_to_dib(png).and_then(|dib| Self::write_bytes(CF_DIB.0 as u32, &dib));
+                png_ok.or(dib_ok)
             }
         }
     }

@@ -130,6 +130,9 @@ impl ClipboardSession {
             files = offer.files.len(),
             "local clipboard changed, announcing"
         );
+        if offer.has(ClipboardFormat::Image) {
+            crate::logbuf::note("已捕获剪贴板图片，正在同步到对面…");
+        }
         out.push(Message::ClipboardOffer(offer));
         Ok(out)
     }
@@ -241,6 +244,9 @@ impl ClipboardSession {
             }
             Err(e) => {
                 tracing::warn!(error = %e, ?format, "could not read local clipboard");
+                if format == ClipboardFormat::Image {
+                    crate::logbuf::note(&format!("读取剪贴板图片失败：{e}"));
+                }
                 Ok(Vec::new())
             }
         }
@@ -248,6 +254,7 @@ impl ClipboardSession {
 
     async fn on_data(&mut self, seq: u64, payload: ClipboardPayload) -> anyhow::Result<Vec<Message>> {
         let bytes = payload.byte_len();
+        let is_image = matches!(payload, ClipboardPayload::Image(_));
         let clipboard = Arc::clone(&self.clipboard);
         let change = tokio::task::spawn_blocking(move || {
             let mut guard = clipboard.blocking_lock();
@@ -262,8 +269,14 @@ impl ClipboardSession {
                 // clipboard back and forth indefinitely.
                 self.sync.note_local_write(count);
                 tracing::info!(seq, bytes, "applied remote clipboard");
+                if is_image {
+                    crate::logbuf::note("已同步图片到本机剪贴板，可直接粘贴。");
+                }
             }
-            Err(e) => tracing::warn!(error = %e, "could not write local clipboard"),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not write local clipboard");
+                crate::logbuf::note(&format!("写入剪贴板失败：{e}"));
+            }
         }
         Ok(Vec::new())
     }

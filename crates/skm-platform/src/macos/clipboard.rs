@@ -11,7 +11,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::ClassType;
 use objc2_app_kit::{
-    NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardTypeHTML,
+    NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSPasteboard, NSPasteboardTypeHTML,
     NSPasteboardTypePNG, NSPasteboardTypeRTF, NSPasteboardTypeString, NSPasteboardTypeTIFF,
     NSPasteboardWriting,
 };
@@ -82,19 +82,15 @@ impl MacClipboard {
     }
 
     fn write_image(&self, png: &[u8]) -> Result<()> {
-        // SAFETY: writing a copy of caller-owned bytes under a valid type constant.
-        unsafe {
-            let data = NSData::with_bytes(png);
-            if !self.pasteboard.setData_forType(Some(&data), NSPasteboardTypePNG) {
-                return Err(Error::Api("pasteboard rejected the image".into()));
-            }
-
-            // Also publish TIFF, which older applications ask for by name.
-            if let Some(rep) = NSBitmapImageRep::imageRepWithData(&data) {
-                if let Some(tiff) = rep.TIFFRepresentation() {
-                    let _ = self.pasteboard.setData_forType(Some(&tiff), NSPasteboardTypeTIFF);
-                }
-            }
+        // Write an NSImage rather than raw PNG bytes. Notes, Preview and most Cocoa
+        // apps look for TIFF / NSImage on the pasteboard; PNG-only entries often
+        // appear in Clipboard Viewer but refuse to paste.
+        let data = NSData::with_bytes(png);
+        let img = NSImage::initWithData(NSImage::alloc(), &data)
+            .ok_or_else(|| Error::Api("could not decode PNG for the pasteboard".into()))?;
+        let writer: &ProtocolObject<dyn NSPasteboardWriting> = ProtocolObject::from_ref(&*img);
+        if !self.pasteboard.writeObjects(&NSArray::from_slice(&[writer])) {
+            return Err(Error::Api("pasteboard rejected the image".into()));
         }
         Ok(())
     }

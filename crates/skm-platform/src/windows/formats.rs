@@ -15,8 +15,12 @@ use std::path::{Path, PathBuf};
 const BMP_FILE_HEADER_LEN: usize = 14;
 /// Offset of `biBitCount` within `BITMAPINFOHEADER`.
 const BI_BIT_COUNT_OFFSET: usize = 14;
+/// Offset of `biCompression` within `BITMAPINFOHEADER`.
+const BI_COMPRESSION_OFFSET: usize = 16;
 /// Offset of `biClrUsed` within `BITMAPINFOHEADER`.
 const BI_CLR_USED_OFFSET: usize = 32;
+/// `BI_BITFIELDS` — masks follow a 40-byte header.
+const BI_BITFIELDS: u32 = 3;
 /// Byte layout of `DROPFILES`: `pFiles`, `POINT`, `fNC`, `fWide`.
 const DROPFILES_HEADER_LEN: usize = 20;
 
@@ -43,6 +47,7 @@ pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>> {
 
     let bit_count = read_u16_le(dib, BI_BIT_COUNT_OFFSET).unwrap_or(0);
     let clr_used = read_u32_le(dib, BI_CLR_USED_OFFSET).unwrap_or(0) as usize;
+    let compression = read_u32_le(dib, BI_COMPRESSION_OFFSET).unwrap_or(0);
 
     // Images of 8 bits or fewer carry a palette between the header and the pixels; its
     // size must be included when computing where the pixel data starts.
@@ -56,7 +61,14 @@ pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>> {
         clr_used
     };
     let palette_bytes = palette_entries * 4;
-    let pixel_offset = BMP_FILE_HEADER_LEN + header_size + palette_bytes;
+    // A 40-byte BITMAPINFOHEADER with BI_BITFIELDS is followed by 3 (or 4) colour masks
+    // that are *not* part of biSize. Snipping Tool 32-bit screenshots use this layout.
+    let extra_masks = if compression == BI_BITFIELDS && header_size == 40 {
+        if bit_count == 32 { 16 } else { 12 }
+    } else {
+        0
+    };
+    let pixel_offset = BMP_FILE_HEADER_LEN + header_size + palette_bytes + extra_masks;
 
     let total = BMP_FILE_HEADER_LEN + dib.len();
     let mut bmp = Vec::with_capacity(total);
@@ -73,6 +85,21 @@ pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>> {
     img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .map_err(|e| Error::Api(format!("could not encode PNG: {e}")))?;
     Ok(png)
+}
+
+/// Accepts PNG clipboard bytes, which GlobalAlloc often pads past IEND.
+pub fn png_bytes_to_png(bytes: &[u8]) -> Result<Vec<u8>> {
+    let start = bytes
+        .windows(8)
+        .position(|w| w == b"\x89PNG\r\n\x1a\n")
+        .ok_or_else(|| Error::Api("clipboard PNG is missing the PNG signature".into()))?;
+    let png = &bytes[start..];
+    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .map_err(|e| Error::Api(format!("could not decode clipboard PNG: {e}")))?;
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .map_err(|e| Error::Api(format!("could not re-encode PNG: {e}")))?;
+    Ok(out)
 }
 
 /// Decodes PNG and produces `CF_DIB` bytes: a BMP with its file header stripped.
@@ -309,6 +336,17 @@ mod tests {
         assert_eq!(decoded.dimensions(), (4, 3));
         assert_eq!(decoded.get_pixel(0, 0), &image::Rgb([255, 0, 0]));
         assert_eq!(decoded.get_pixel(3, 2), &image::Rgb([0, 0, 255]));
+    }
+
+    #[test]
+    fn padded_png_clipboard_bytes_still_decode() {
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(2, 2))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        png.extend_from_slice(&[0u8; 64]);
+        let cleaned = png_bytes_to_png(&png).expect("padded png");
+        assert!(cleaned.starts_with(b"\x89PNG"));
     }
 
     #[test]
