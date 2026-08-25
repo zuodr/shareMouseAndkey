@@ -98,6 +98,8 @@ cat > "$BUNDLE/Contents/Info.plist" <<PLIST
     <true/>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>SKM 需要通过局域网与另一台电脑共享键盘和鼠标。请点允许，否则对端能连上端口但无法完成加密。</string>
     ${ICON_ENTRY}
 </dict>
 </plist>

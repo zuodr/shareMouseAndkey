@@ -17,6 +17,7 @@ use skm_platform::{CaptureEvent, InputCapture, InputInjector};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncWrite;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
@@ -53,6 +54,18 @@ struct Registration {
     screen: ScreenId,
     geometry: ScreenGeometry,
     handle: ClientHandle,
+}
+
+#[derive(Clone)]
+struct HandshakeCtx {
+    acceptor: TlsAcceptor,
+    tls: Arc<TlsIdentity>,
+    store: Arc<tokio::sync::Mutex<PeerStore>>,
+    inbound: mpsc::UnboundedSender<(ScreenId, Message)>,
+    register: mpsc::UnboundedSender<Registration>,
+    server_screen: ScreenId,
+    default_mapping: ModifierMapping,
+    pair_mode: bool,
 }
 
 pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
@@ -139,14 +152,19 @@ pub async fn run_with_stop(
         "server ready"
     );
     crate::logbuf::note(&format!(
-        "服务端已就绪：屏幕 {local}，{w}x{h}，监听 {listen}",
+        "服务端已就绪：屏幕 {local}，{w}x{h}，监听 {listen}（接收线程 v3）",
         w = geometry.width,
         h = geometry.height,
         listen = args.listen,
     ));
     crate::logbuf::note("对面连上后窗口会提示。把鼠标推到屏幕边缘并顶住约半秒即可穿梭。");
     #[cfg(target_os = "macos")]
-    crate::logbuf::note("本机是主机：请在系统设置 → 网络 → 防火墙 中允许 SKM 入站（端口 24810）。");
+    {
+        touch_local_network();
+        crate::logbuf::note(
+            "本机是主机：请允许「本地网络」，并在系统设置 → 网络 → 防火墙 中允许 SKM 入站。弹出权限请点允许。",
+        );
+    }
     skm_platform::prevent_system_idle_sleep(true);
     skm_platform::prevent_display_idle_sleep(true);
 
@@ -155,63 +173,22 @@ pub async fn run_with_stop(
     let mut clients: HashMap<ScreenId, ClientHandle> = HashMap::new();
     let mut poll = tokio::time::interval(CLIPBOARD_POLL);
 
-    // Accept must not share a select with the mouse hook. A busy capture stream would
-    // otherwise leave new TCP sockets in the kernel backlog: the client sees "connected"
-    // then TLS times out. This task only accepts and spawns handshakes.
-    let accept_task = {
-        let inbound_tx = inbound_tx.clone();
-        let register_tx = register_tx.clone();
-        let server_screen = local.clone();
-        let acceptor = acceptor.clone();
-        let tls = Arc::clone(&tls);
-        let store = Arc::clone(&store);
-        let pair_mode = args.pair;
-        let mut accept_stop = stop.clone();
-        tokio::spawn(async move {
-            crate::logbuf::note("已开始独立接收连接。对面连上时这里会立刻出现「正在加密」。");
-            loop {
-                tokio::select! {
-                    _ = crate::stop::until_set(&mut accept_stop) => break,
-                    accepted = listener.accept() => {
-                        let (stream, addr) = match accepted {
-                            Ok(v) => v,
-                            Err(e) => {
-                                tracing::warn!(error = %e, "accept failed");
-                                break;
-                            }
-                        };
-                        tracing::info!(%addr, "tcp accepted, starting TLS");
-                        crate::logbuf::note(&format!("对面 TCP 已连上 {addr}，正在加密握手…"));
-                        let inbound = inbound_tx.clone();
-                        let register = register_tx.clone();
-                        let server_screen = server_screen.clone();
-                        let acceptor = acceptor.clone();
-                        let tls = Arc::clone(&tls);
-                        let store = Arc::clone(&store);
-                        tokio::spawn(async move {
-                            if let Err(e) = handshake(
-                                stream,
-                                addr,
-                                server_screen,
-                                default_mapping,
-                                inbound,
-                                register,
-                                acceptor,
-                                tls,
-                                store,
-                                pair_mode,
-                            )
-                            .await
-                            {
-                                tracing::warn!(%addr, error = %format!("{e:#}"), "client handshake failed");
-                                crate::logbuf::note(&format!("与 {addr} 的加密握手失败：{e:#}"));
-                            }
-                        });
-                    }
-                }
-            }
-        })
+    let handshake = HandshakeCtx {
+        acceptor,
+        tls: Arc::clone(&tls),
+        store: Arc::clone(&store),
+        inbound: inbound_tx,
+        register: register_tx,
+        server_screen: local.clone(),
+        default_mapping,
+        pair_mode: args.pair,
     };
+    let accept_running = Arc::new(AtomicBool::new(true));
+    let accept_thread = spawn_accept_thread(
+        listener,
+        Arc::clone(&accept_running),
+        handshake,
+    );
 
     loop {
         tokio::select! {
@@ -292,10 +269,103 @@ pub async fn run_with_stop(
             }
         }
     }
-    accept_task.abort();
+    accept_running.store(false, Ordering::SeqCst);
+    wake_accept_thread(args.listen.port());
+    let _ = accept_thread.join();
     skm_platform::prevent_display_idle_sleep(false);
     skm_platform::prevent_system_idle_sleep(false);
     Ok(())
+}
+
+fn spawn_accept_thread(
+    listener: TcpListener,
+    running: Arc<AtomicBool>,
+    ctx: HandshakeCtx,
+) -> std::thread::JoinHandle<()> {
+    let rt = tokio::runtime::Handle::current();
+    std::thread::Builder::new()
+        .name("skm-accept".into())
+        .spawn(move || {
+            let std_listener = match listener.into_std() {
+                Ok(l) => l,
+                Err(e) => {
+                    crate::logbuf::note(&format!("无法接管监听套接字：{e}"));
+                    return;
+                }
+            };
+            if let Err(e) = std_listener.set_nonblocking(false) {
+                crate::logbuf::note(&format!("无法设置阻塞接收：{e}"));
+                return;
+            }
+            crate::logbuf::note(
+                "已开始独立接收连接（系统线程）。对面连上时这里会立刻出现「正在加密」。",
+            );
+            while running.load(Ordering::SeqCst) {
+                let (sock, addr) = match std_listener.accept() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if running.load(Ordering::SeqCst) {
+                            tracing::warn!(error = %e, "accept failed");
+                        }
+                        break;
+                    }
+                };
+                if !running.load(Ordering::SeqCst) {
+                    break;
+                }
+                if addr.ip().is_loopback() {
+                    continue;
+                }
+                tracing::info!(%addr, "tcp accepted, starting TLS");
+                crate::logbuf::note(&format!("对面 TCP 已连上 {addr}，正在加密握手…"));
+                let _ = sock.set_nodelay(true);
+                let _ = sock.set_nonblocking(true);
+                let ctx = ctx.clone();
+                rt.spawn(tokio::task::unconstrained(async move {
+                    let stream = match TcpStream::from_std(sock) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::warn!(%addr, error = %e, "tokio wrap failed");
+                            crate::logbuf::note(&format!("无法接管 {addr} 的套接字：{e}"));
+                            return;
+                        }
+                    };
+                    if let Err(e) = handshake(
+                        stream,
+                        addr,
+                        ctx.server_screen,
+                        ctx.default_mapping,
+                        ctx.inbound,
+                        ctx.register,
+                        ctx.acceptor,
+                        ctx.tls,
+                        ctx.store,
+                        ctx.pair_mode,
+                    )
+                    .await
+                    {
+                        tracing::warn!(%addr, error = %format!("{e:#}"), "client handshake failed");
+                        crate::logbuf::note(&format!("与 {addr} 的加密握手失败：{e:#}"));
+                    }
+                }));
+            }
+        })
+        .expect("spawn accept thread")
+}
+
+fn wake_accept_thread(port: u16) {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(400));
+}
+
+/// macOS 15+ silently filters LAN payloads until the app has Local Network permission.
+/// A multicast datagram forces the system prompt; the TCP handshake itself is not enough.
+#[cfg(target_os = "macos")]
+fn touch_local_network() {
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        let _ = sock.set_broadcast(true);
+        let _ = sock.send_to(b"skm", "224.0.0.251:5353");
+    }
 }
 
 fn broadcast(clients: &HashMap<ScreenId, ClientHandle>, messages: Vec<Message>) {
@@ -530,6 +600,30 @@ async fn handshake(
     // Input latency matters more than packet efficiency, so disable Nagle's algorithm.
     stream.set_nodelay(true)?;
 
+    match tokio::time::timeout(Duration::from_secs(3), stream.readable()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => anyhow::bail!("socket became unreadable before TLS: {e}"),
+        Err(_) => anyhow::bail!(
+            "TCP from {addr} produced no TLS data in 3s. Allow Local Network and the firewall for SKM."
+        ),
+    }
+    {
+        let mut head = [0u8; 8];
+        match stream.peek(&mut head).await {
+            Ok(0) => anyhow::bail!("peer {addr} closed before sending TLS"),
+            Ok(n) => {
+                tracing::info!(%addr, first = ?&head[..n], "bytes before TLS");
+                if head[0] != 0x16 {
+                    anyhow::bail!(
+                        "peer {addr} did not start TLS (first byte {:#04x})",
+                        head[0]
+                    );
+                }
+            }
+            Err(e) => anyhow::bail!("peek before TLS failed: {e}"),
+        }
+    }
+
     let tls_stream = match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
     {
         Ok(Ok(s)) => s,
@@ -538,6 +632,7 @@ async fn handshake(
         }
         Err(_) => anyhow::bail!("TLS handshake with the client timed out"),
     };
+    tracing::info!(%addr, "TLS established");
 
     // Taken straight from the completed handshake rather than a shared slot, so
     // concurrent connections cannot observe each other's certificates.

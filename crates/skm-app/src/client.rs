@@ -82,6 +82,11 @@ pub async fn run_with_stop(
                                  请看 Mac 日志——若没有「已开始独立接收连接」或「对面 TCP 已连上」，\
                                  说明 Mac 还在跑旧版。请完全退出托盘里的 SKM，在 Mac 上重新运行 bash make-macos-app.sh，再打开新的 SKM.app。",
                             );
+                        } else if msg.contains("tls handshake eof") || msg.contains("handshake eof") {
+                            crate::logbuf::note(
+                                "加密握手被对面掐断。请看 Mac 日志：若有「正在加密」随后失败，请允许「本地网络」和防火墙；\
+                                 若完全没有「接收线程 v3」，说明还在跑旧版 SKM.app。",
+                            );
                         } else if msg.contains("TLS handshake") {
                             crate::logbuf::note(
                                 "加密握手失败。请确认对面已点「开始共享」且角色是「主机端」，\
