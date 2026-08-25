@@ -73,6 +73,47 @@ struct TapState {
     origin: (i32, i32),
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    /// 控制硬件鼠标的移动是否驱动屏幕上的光标。
+    ///
+    /// `boolean_t` 在 Darwin 上是 `int`，所以这里用 i32 而不是 bool，避免 ABI 不符。
+    fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
+}
+
+/// 接管（false）或归还（true）屏幕光标。
+///
+/// macOS 上光单靠丢弃事件是拦不住光标的：光标位置由 WindowServer 独立维护，
+/// 硬件移动照样驱动它。指针明明已经交给对面机器了，本机光标还在跟着手乱跑。
+/// 必须解除这层关联，鼠标才只剩下「产生增量事件」这一个作用。
+///
+/// 解除之后 event tap 依旧能收到移动事件、`MOUSE_EVENT_DELTA_*` 依旧有效，
+/// 这正是转发所需要的。
+fn set_cursor_association(connected: bool) {
+    // SAFETY: 只有一个整型入参，无前置条件。
+    let err = unsafe { CGAssociateMouseAndMouseCursorPosition(i32::from(connected)) };
+    if err != 0 {
+        tracing::warn!(err, connected, "无法切换光标关联状态");
+    }
+}
+
+/// 装一道兜底：进程 panic 时把光标还回去。
+///
+/// 发布配置用的是 `panic = "abort"`，这种模式下 `Drop` 根本不会执行，正常的
+/// 归还路径全部失效。而光标一旦没还，用户的鼠标就彻底不动了，只能重启或注销 ——
+/// 这个后果比 panic 本身严重得多。panic 钩子在 abort 之前仍会被调用，正好用来
+/// 兜住这一步。
+fn install_cursor_panic_guard() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            set_cursor_association(true);
+            previous(info);
+        }));
+    });
+}
+
 pub struct MacCapture {
     intercepting: Arc<AtomicBool>,
     /// Run loop of the tap thread, so `stop` can break it out of `CFRunLoopRun`.
@@ -87,6 +128,8 @@ impl MacCapture {
                 "Accessibility permission has not been granted".into(),
             ));
         }
+        install_cursor_panic_guard();
+
         Ok(Self {
             intercepting: Arc::new(AtomicBool::new(false)),
             runloop: Arc::new(AtomicPtr::new(std::ptr::null_mut())),
@@ -123,6 +166,10 @@ impl InputCapture for MacCapture {
     }
 
     fn stop(&mut self) -> Result<()> {
+        // 无条件归还光标，且要在所有提前返回之前 —— 少还一次，用户的鼠标就再
+        // 也动不了了，只能重启或注销。
+        set_cursor_association(true);
+
         let Some(handle) = self.thread.take() else {
             return Ok(());
         };
@@ -142,6 +189,9 @@ impl InputCapture for MacCapture {
 
     fn set_intercepting(&mut self, intercept: bool) -> Result<()> {
         self.intercepting.store(intercept, Ordering::Release);
+        // 拦截期间把光标从鼠标上摘下来，否则指针已经交给对面了，本机光标还在
+        // 跟着手动。归还时务必接回去。
+        set_cursor_association(!intercept);
         Ok(())
     }
 
