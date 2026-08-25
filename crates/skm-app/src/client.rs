@@ -76,6 +76,10 @@ pub async fn run_with_stop(
                     Err(e) => {
                         tracing::warn!(error = %format!("{e:#}"), "connection ended");
                         let msg = format!("{e:#}");
+                        // 先原样输出完整错误，再给下面的分类提示。分类只覆盖已知的
+                        // 几种情况，一旦碰上没料到的原因（证书被拒、收到 alert 等），
+                        // 只看提示是查不出所以然的 —— 原文必须留在日志里。
+                        crate::logbuf::note(&format!("连接失败：{msg}"));
                         if msg.contains("timed out") {
                             crate::logbuf::note(
                                 "加密握手超时：Mac 内核收下了连接，但 SKM 没有完成加密。\
