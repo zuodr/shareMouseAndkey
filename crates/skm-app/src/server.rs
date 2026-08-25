@@ -310,11 +310,19 @@ fn spawn_accept_thread(
                         break;
                     }
                 };
+                // 停止时会先把 running 置否、再自连一次把阻塞的 accept 唤醒，
+                // 所以那条唤醒连接在这里就被拦下了。
+                //
+                // 曾经这之后还有一句「源地址是回环就 continue」，用来滤那条唤醒
+                // 连接——但它是多余的，而且极其隐蔽地有害：`continue` 会析构
+                // sock，当场给对端发 FIN，却一行日志都不留。对端只看到「TCP 连上
+                // 了、随即被关闭」，本机日志里则完全没有痕迹，无从查起。
+                //
+                // 而回环来源的连接完全可能是合法的：Mac 上装了 TUN 模式的代理，
+                // 入站连接会经本机转发后再送到监听端口，源地址就成了回环。同机
+                // 自测（主机与客户端跑在一台机器上）同理。
                 if !running.load(Ordering::SeqCst) {
                     break;
-                }
-                if addr.ip().is_loopback() {
-                    continue;
                 }
                 tracing::info!(%addr, "tcp accepted, starting TLS");
                 crate::logbuf::note(&format!("对面 TCP 已连上 {addr}，正在加密握手…"));
