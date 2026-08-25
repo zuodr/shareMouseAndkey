@@ -155,6 +155,64 @@ pub async fn run_with_stop(
     let mut clients: HashMap<ScreenId, ClientHandle> = HashMap::new();
     let mut poll = tokio::time::interval(CLIPBOARD_POLL);
 
+    // Accept must not share a select with the mouse hook. A busy capture stream would
+    // otherwise leave new TCP sockets in the kernel backlog: the client sees "connected"
+    // then TLS times out. This task only accepts and spawns handshakes.
+    let accept_task = {
+        let inbound_tx = inbound_tx.clone();
+        let register_tx = register_tx.clone();
+        let server_screen = local.clone();
+        let acceptor = acceptor.clone();
+        let tls = Arc::clone(&tls);
+        let store = Arc::clone(&store);
+        let pair_mode = args.pair;
+        let mut accept_stop = stop.clone();
+        tokio::spawn(async move {
+            crate::logbuf::note("已开始独立接收连接。对面连上时这里会立刻出现「正在加密」。");
+            loop {
+                tokio::select! {
+                    _ = crate::stop::until_set(&mut accept_stop) => break,
+                    accepted = listener.accept() => {
+                        let (stream, addr) = match accepted {
+                            Ok(v) => v,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "accept failed");
+                                break;
+                            }
+                        };
+                        tracing::info!(%addr, "tcp accepted, starting TLS");
+                        crate::logbuf::note(&format!("对面 TCP 已连上 {addr}，正在加密握手…"));
+                        let inbound = inbound_tx.clone();
+                        let register = register_tx.clone();
+                        let server_screen = server_screen.clone();
+                        let acceptor = acceptor.clone();
+                        let tls = Arc::clone(&tls);
+                        let store = Arc::clone(&store);
+                        tokio::spawn(async move {
+                            if let Err(e) = handshake(
+                                stream,
+                                addr,
+                                server_screen,
+                                default_mapping,
+                                inbound,
+                                register,
+                                acceptor,
+                                tls,
+                                store,
+                                pair_mode,
+                            )
+                            .await
+                            {
+                                tracing::warn!(%addr, error = %format!("{e:#}"), "client handshake failed");
+                                crate::logbuf::note(&format!("与 {addr} 的加密握手失败：{e:#}"));
+                            }
+                        });
+                    }
+                }
+            }
+        })
+    };
+
     loop {
         tokio::select! {
             // Pause must be first: a busy mouse hook would otherwise starve the stop
@@ -166,28 +224,6 @@ pub async fn run_with_stop(
                 let _ = capture.set_intercepting(false);
                 crate::logbuf::note("已暂停");
                 break;
-            }
-
-            // Accept lives here, not in the inner select: a busy mouse hook would
-            // otherwise starve new connections and the client would see a TLS timeout.
-            accepted = listener.accept() => {
-                let (stream, addr) = accepted.context("accepting a client")?;
-                tracing::info!(%addr, "tcp accepted, starting TLS");
-                let inbound = inbound_tx.clone();
-                let register = register_tx.clone();
-                let server_screen = local.clone();
-                let acceptor = acceptor.clone();
-                let tls = Arc::clone(&tls);
-                let store = Arc::clone(&store);
-                let pair_mode = args.pair;
-                tokio::spawn(async move {
-                    if let Err(e) = handshake(
-                        stream, addr, server_screen, default_mapping, inbound, register,
-                        acceptor, tls, store, pair_mode,
-                    ).await {
-                        tracing::warn!(%addr, error = %format!("{e:#}"), "client handshake failed");
-                    }
-                });
             }
 
             Some(reg) = register_rx.recv() => {
@@ -256,6 +292,7 @@ pub async fn run_with_stop(
             }
         }
     }
+    accept_task.abort();
     skm_platform::prevent_display_idle_sleep(false);
     skm_platform::prevent_system_idle_sleep(false);
     Ok(())

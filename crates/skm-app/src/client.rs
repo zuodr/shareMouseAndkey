@@ -76,7 +76,13 @@ pub async fn run_with_stop(
                     Err(e) => {
                         tracing::warn!(error = %format!("{e:#}"), "connection ended");
                         let msg = format!("{e:#}");
-                        if msg.contains("TLS handshake") {
+                        if msg.contains("timed out") {
+                            crate::logbuf::note(
+                                "加密握手超时：Mac 内核收下了连接，但 SKM 没有完成加密。\
+                                 请看 Mac 日志——若没有「已开始独立接收连接」或「对面 TCP 已连上」，\
+                                 说明 Mac 还在跑旧版。请完全退出托盘里的 SKM，在 Mac 上重新运行 bash make-macos-app.sh，再打开新的 SKM.app。",
+                            );
+                        } else if msg.contains("TLS handshake") {
                             crate::logbuf::note(
                                 "加密握手失败。请确认对面已点「开始共享」且角色是「主机端」，\
                                  本机填写的是主机的局域网 IP，两端都勾选「允许新设备配对」。\
@@ -151,10 +157,11 @@ async fn connect_and_serve(
                 "TLS handshake with the server failed",
             ));
         }
-        Err(_) => anyhow::bail!(
-            "TLS handshake with the server timed out. \
-             The host accepted TCP but never finished encryption."
-        ),
+                        Err(_) => anyhow::bail!(
+                            "TLS handshake with the server timed out. \
+                             The host accepted TCP but never finished encryption. \
+                             If the Mac log has no line 「对面 TCP 已连上」, it is still running an old SKM.app — quit the tray copy and rebuild."
+                        ),
     };
 
     let server_fp = {
