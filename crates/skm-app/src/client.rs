@@ -25,6 +25,9 @@ const CLIPBOARD_POLL: std::time::Duration = std::time::Duration::from_millis(250
 /// reboot - so losing the link is routine rather than fatal.
 const RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// How long to wait for the host to finish TLS after TCP has already connected.
+const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+
 enum ClientTick {
     Incoming(Result<Message, skm_net::Error>),
     Pump,
@@ -70,7 +73,17 @@ pub async fn run_with_stop(
             ) => {
                 match result {
                     Ok(()) => tracing::info!("server closed the connection"),
-                    Err(e) => tracing::warn!(error = %e, "connection ended"),
+                    Err(e) => {
+                        tracing::warn!(error = %format!("{e:#}"), "connection ended");
+                        let msg = format!("{e:#}");
+                        if msg.contains("TLS handshake") {
+                            crate::logbuf::note(
+                                "加密握手失败。请确认对面已点「开始共享」且角色是「主机端」，\
+                                 本机填写的是主机的局域网 IP，两端都勾选「允许新设备配对」。\
+                                 Mac 作主机时还要在防火墙里允许 SKM 入站。",
+                            );
+                        }
+                    }
                 }
                 tokio::select! {
                     _ = crate::stop::until_set(&mut stop) => {
@@ -123,12 +136,26 @@ async fn connect_and_serve(
         .await
         .with_context(|| format!("connecting to {target}"))?;
     stream.set_nodelay(true)?;
+    tracing::info!(%target, "tcp connected, starting TLS");
 
     let sni = ServerName::try_from(skm_net::tls::SNI_NAME)?.to_owned();
-    let tls_stream = connector
-        .connect(sni, stream)
-        .await
-        .context("TLS handshake with the server failed")?;
+    let tls_stream = match tokio::time::timeout(
+        TLS_HANDSHAKE_TIMEOUT,
+        connector.connect(sni, stream),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            return Err(anyhow::Error::from(e).context(
+                "TLS handshake with the server failed",
+            ));
+        }
+        Err(_) => anyhow::bail!(
+            "TLS handshake with the server timed out. \
+             The host accepted TCP but never finished encryption."
+        ),
+    };
 
     let server_fp = {
         let (_, conn) = tls_stream.get_ref();

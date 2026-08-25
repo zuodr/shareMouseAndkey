@@ -513,7 +513,16 @@ impl eframe::App for SkmGui {
                                     }
                                     if self.lan_addresses.len() > 1 {
                                         ui.label(
-                                            egui::RichText::new("💡 提示：多网卡时，请在对面客户端填入与 Mac 处于同一网段的 IP 地址。")
+                                            egui::RichText::new("💡 提示：多网卡时，请在对面客户端填入与主机处于同一网段的 IP 地址。")
+                                                .size(12.0)
+                                                .color(pal().muted),
+                                        );
+                                    }
+                                    #[cfg(target_os = "macos")]
+                                    {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            egui::RichText::new("Mac 作主机时：系统设置 → 网络 → 防火墙 需允许 SKM 入站，否则对面会报加密握手失败。")
                                                 .size(12.0)
                                                 .color(pal().muted),
                                         );
@@ -543,7 +552,7 @@ impl eframe::App for SkmGui {
                                 });
                                 ui.add_space(6.0);
                                 ui.label(
-                                    egui::RichText::new("请在 Windows 主机界面的「本机局域网 IP」中查看并复制。")
+                                    egui::RichText::new("请在对面「主机端」窗口的「本机局域网 IP」中查看并复制。Windows 当被控时，这里填 Mac 的地址。")
                                         .size(12.0)
                                         .color(pal().muted),
                                 );
@@ -786,7 +795,7 @@ impl eframe::App for SkmGui {
 
                         // Collapsible help & advanced
                         egui::CollapsingHeader::new(
-                            egui::RichText::new("📖 macOS 客户端使用指南").color(pal().muted).size(13.0),
+                            egui::RichText::new("📖 使用指南").color(pal().muted).size(13.0),
                         )
                         .id_salt("mac-help")
                         .show(ui, |ui| {
@@ -797,9 +806,10 @@ impl eframe::App for SkmGui {
                                         "1. 将项目或 SKM.app 部署到 Mac\n\
                                          2. 首次启动时若弹出权限请求，点击「打开系统设置」，开启「辅助功能」中的 SKM\n\
                                          3. 授权后点击窗口上的「我已打开开关，重启」\n\
-                                         4. Mac 端角色选择「客户端」，填入 Windows 主机的局域网 IP\n\
-                                         5. Windows 端先点击「开始共享」，Mac 端再点击「开始共享」\n\
-                                         6. 鼠标推至设定的屏幕边缘，即可无缝穿梭操作",
+                                         4. 键鼠插在哪台电脑，哪台就选「主机端」；另一台选「客户端」并填写主机的局域网 IP\n\
+                                         5. 两端都勾选「允许新设备配对」，先点主机的「开始共享」，再点客户端\n\
+                                         6. Mac 作主机时，系统设置 → 网络 → 防火墙 需允许 SKM 入站\n\
+                                         7. 鼠标推至设定的屏幕边缘，即可无缝穿梭操作",
                                     )
                                     .size(12.5)
                                     .color(pal().text),

@@ -169,7 +169,9 @@ impl Settings {
         let Ok(text) = std::fs::read_to_string(&p) else {
             return Self::default();
         };
-        toml::from_str(&text).unwrap_or_default()
+        let mut s: Self = toml::from_str(&text).unwrap_or_default();
+        s.normalize_stock_identity();
+        s
     }
 
     pub fn save(&self) {
@@ -180,22 +182,68 @@ impl Settings {
     }
 
     pub fn apply_role_defaults(&mut self, role: Role) {
-        let is_stock = matches!(
+        self.role = role;
+        // Role is who holds the keyboard, not who this computer is. Switching
+        // Host↔Client must not rename Windows to "mac" or Mac to "win", or the
+        // pairing store (keyed by those names) will no longer match.
+        self.normalize_stock_identity();
+    }
+
+    fn is_stock_names(&self) -> bool {
+        matches!(
             (self.name.as_str(), self.other_name.as_str()),
             ("win", "mac") | ("mac", "win")
-        );
-        self.role = role;
-        if is_stock {
-            match role {
-                Role::Host => {
-                    self.name = "win".into();
-                    self.other_name = "mac".into();
-                }
-                Role::Client => {
-                    self.name = "mac".into();
-                    self.other_name = "win".into();
-                }
-            }
+        )
+    }
+
+    /// Keep the default `win`/`mac` labels tied to the physical machine.
+    fn normalize_stock_identity(&mut self) {
+        if !self.is_stock_names() {
+            return;
         }
+        if cfg!(target_os = "macos") {
+            self.name = "mac".into();
+            self.other_name = "win".into();
+        } else {
+            self.name = "win".into();
+            self.other_name = "mac".into();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_role_does_not_swap_stock_machine_names() {
+        let mut s = Settings {
+            role: Role::Host,
+            name: "win".into(),
+            other_name: "mac".into(),
+            ..Settings::default()
+        };
+        s.apply_role_defaults(Role::Client);
+        if cfg!(target_os = "macos") {
+            assert_eq!(s.name, "mac");
+            assert_eq!(s.other_name, "win");
+        } else {
+            assert_eq!(s.name, "win");
+            assert_eq!(s.other_name, "mac");
+        }
+        assert_eq!(s.role, Role::Client);
+    }
+
+    #[test]
+    fn custom_names_are_left_alone() {
+        let mut s = Settings {
+            role: Role::Host,
+            name: "desk".into(),
+            other_name: "laptop".into(),
+            ..Settings::default()
+        };
+        s.apply_role_defaults(Role::Client);
+        assert_eq!(s.name, "desk");
+        assert_eq!(s.other_name, "laptop");
     }
 }

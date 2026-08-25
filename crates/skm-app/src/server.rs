@@ -30,12 +30,16 @@ const CLIPBOARD_POLL: std::time::Duration = std::time::Duration::from_millis(250
 
 enum ServerTick {
     Pump,
-    Accept(std::io::Result<(TcpStream, std::net::SocketAddr)>),
-    Register(Registration),
     Capture(CaptureEvent),
     Inbound((ScreenId, Message)),
     Poll,
 }
+
+/// How long the host waits for a client to finish the TLS handshake.
+///
+/// The TCP socket is already accepted; if encryption never completes the task
+/// would otherwise sit until the OS times out, which looks like a silent stall.
+const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// A connected client screen.
 struct ClientHandle {
@@ -141,6 +145,8 @@ pub async fn run_with_stop(
         listen = args.listen,
     ));
     crate::logbuf::note("对面连上后窗口会提示。把鼠标推到屏幕边缘并顶住约半秒即可穿梭。");
+    #[cfg(target_os = "macos")]
+    crate::logbuf::note("本机是主机：请在系统设置 → 网络 → 防火墙 中允许 SKM 入站（端口 24810）。");
     skm_platform::prevent_system_idle_sleep(true);
     skm_platform::prevent_display_idle_sleep(true);
 
@@ -162,14 +168,49 @@ pub async fn run_with_stop(
                 break;
             }
 
+            // Accept lives here, not in the inner select: a busy mouse hook would
+            // otherwise starve new connections and the client would see a TLS timeout.
+            accepted = listener.accept() => {
+                let (stream, addr) = accepted.context("accepting a client")?;
+                tracing::info!(%addr, "tcp accepted, starting TLS");
+                let inbound = inbound_tx.clone();
+                let register = register_tx.clone();
+                let server_screen = local.clone();
+                let acceptor = acceptor.clone();
+                let tls = Arc::clone(&tls);
+                let store = Arc::clone(&store);
+                let pair_mode = args.pair;
+                tokio::spawn(async move {
+                    if let Err(e) = handshake(
+                        stream, addr, server_screen, default_mapping, inbound, register,
+                        acceptor, tls, store, pair_mode,
+                    ).await {
+                        tracing::warn!(%addr, error = %format!("{e:#}"), "client handshake failed");
+                    }
+                });
+            }
+
+            Some(reg) = register_rx.recv() => {
+                tracing::info!(
+                    screen = %reg.screen,
+                    width = reg.geometry.width,
+                    height = reg.geometry.height,
+                    "client joined"
+                );
+                crate::logbuf::note(&format!(
+                    "已连接 {}（{}x{}）。现在可以把鼠标推出屏幕边缘。",
+                    reg.screen, reg.geometry.width, reg.geometry.height
+                ));
+                engine.register_screen(reg.screen.clone(), reg.geometry);
+                clients.insert(reg.screen, reg.handle);
+            }
+
             tick = async {
                 tokio::select! {
                     biased;
                     Some(event) = capture_rx.recv() => ServerTick::Capture(event),
                     _ = std::future::ready(()), if session.has_outgoing() => ServerTick::Pump,
-                    Some(reg) = register_rx.recv() => ServerTick::Register(reg),
                     Some(pair) = inbound_rx.recv() => ServerTick::Inbound(pair),
-                    accepted = listener.accept() => ServerTick::Accept(accepted),
                     _ = poll.tick() => ServerTick::Poll,
                 }
             } => {
@@ -177,38 +218,6 @@ pub async fn run_with_stop(
                     ServerTick::Pump => {
                         let msgs = session.pump_outgoing().await?;
                         broadcast(&clients, msgs);
-                    }
-                    ServerTick::Accept(accepted) => {
-                        let (stream, addr) = accepted.context("accepting a client")?;
-                        let inbound = inbound_tx.clone();
-                        let register = register_tx.clone();
-                        let server_screen = local.clone();
-                        let acceptor = acceptor.clone();
-                        let tls = Arc::clone(&tls);
-                        let store = Arc::clone(&store);
-                        let pair_mode = args.pair;
-                        tokio::spawn(async move {
-                            if let Err(e) = handshake(
-                                stream, addr, server_screen, default_mapping, inbound, register,
-                                acceptor, tls, store, pair_mode,
-                            ).await {
-                                tracing::warn!(%addr, error = %e, "client handshake failed");
-                            }
-                        });
-                    }
-                    ServerTick::Register(reg) => {
-                        tracing::info!(
-                            screen = %reg.screen,
-                            width = reg.geometry.width,
-                            height = reg.geometry.height,
-                            "client joined"
-                        );
-                        crate::logbuf::note(&format!(
-                            "已连接 {}（{}x{}）。现在可以把鼠标推出屏幕边缘。",
-                            reg.screen, reg.geometry.width, reg.geometry.height
-                        ));
-                        engine.register_screen(reg.screen.clone(), reg.geometry);
-                        clients.insert(reg.screen, reg.handle);
                     }
                     ServerTick::Capture(event) => {
                         handle_capture(
@@ -484,10 +493,14 @@ async fn handshake(
     // Input latency matters more than packet efficiency, so disable Nagle's algorithm.
     stream.set_nodelay(true)?;
 
-    let tls_stream = acceptor
-        .accept(stream)
-        .await
-        .context("TLS handshake with the client failed")?;
+    let tls_stream = match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            return Err(anyhow::Error::from(e).context("TLS handshake with the client failed"));
+        }
+        Err(_) => anyhow::bail!("TLS handshake with the client timed out"),
+    };
 
     // Taken straight from the completed handshake rather than a shared slot, so
     // concurrent connections cannot observe each other's certificates.
