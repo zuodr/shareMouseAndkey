@@ -319,7 +319,16 @@ fn spawn_accept_thread(
                 tracing::info!(%addr, "tcp accepted, starting TLS");
                 crate::logbuf::note(&format!("对面 TCP 已连上 {addr}，正在加密握手…"));
                 let _ = sock.set_nodelay(true);
-                let _ = sock.set_nonblocking(true);
+                // 交给 tokio 之前必须切成非阻塞。阻塞的套接字在异步读写里永远
+                // 不会就绪，表现正是「对面 TCP 已连上」之后卡死到握手超时 ——
+                // 所以这里的失败不能吞掉，否则下次再出问题依旧无从查起。
+                if let Err(e) = sock.set_nonblocking(true) {
+                    tracing::warn!(%addr, error = %e, "set_nonblocking failed");
+                    crate::logbuf::note(&format!(
+                        "套接字切换非阻塞失败 {addr}：{e}，本次连接无法完成握手。"
+                    ));
+                    continue;
+                }
                 let ctx = ctx.clone();
                 rt.spawn(tokio::task::unconstrained(async move {
                     let stream = match TcpStream::from_std(sock) {
