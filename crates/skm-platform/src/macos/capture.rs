@@ -71,6 +71,12 @@ struct TapState {
     mods: Modifiers,
     /// Top-left of the desktop bounding box; subtracted so CursorAt is 0-based.
     origin: (i32, i32),
+    /// 拦截期间光标被钉住的位置。`None` 表示这一轮还没钉下。
+    anchor: Option<core_graphics::geometry::CGPoint>,
+    /// 上一次回调时的拦截状态，用来识别「刚进入拦截」那一刻 —— 锚点要在那时重设。
+    ///
+    /// 从别的线程通知反而更绕：状态变化在回调里自己就看得出来。
+    was_intercepting: bool,
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -79,6 +85,22 @@ extern "C" {
     ///
     /// `boolean_t` 在 Darwin 上是 `int`，所以这里用 i32 而不是 bool，避免 ABI 不符。
     fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
+
+    /// 直接把光标挪到指定位置，且不产生鼠标事件。
+    fn CGWarpMouseCursorPosition(new_position: core_graphics::geometry::CGPoint) -> i32;
+}
+
+/// 把光标按在 `anchor` 不动，且不生成任何事件。
+///
+/// 这是解除关联之外的第二道保险。`CGAssociateMouseAndMouseCursorPosition` 并非
+/// 在所有机器上都可靠 —— tap 被系统禁用又恢复之后尤其如此 —— 它一旦失效，光标
+/// 就会重新跟着手跑，而指针明明已经交给对面了。每次移动都拉回锚点这条路不依赖
+/// 那个开关，成没成当场就看得见。
+fn pin_cursor(anchor: core_graphics::geometry::CGPoint) {
+    // SAFETY: 只传入一个按值传递的点，无前置条件。
+    unsafe {
+        CGWarpMouseCursorPosition(anchor);
+    }
 }
 
 /// 接管（false）或归还（true）屏幕光标。
@@ -250,6 +272,8 @@ fn tap_thread(
         intercepting,
         mods: Modifiers::empty(),
         origin: super::virtual_desktop_origin(),
+        anchor: None,
+        was_intercepting: false,
     });
 
     let events = vec![
@@ -336,6 +360,18 @@ fn handle_event(
     };
     let intercepting = state.intercepting.load(Ordering::Acquire);
 
+    // 每一轮拦截重新钉一次锚点。用「上一次的状态」来识别这一刻，比从别的线程
+    // 通知过来简单得多。归还时清空，免得下一轮沿用上一轮的旧位置。
+    if intercepting != state.was_intercepting {
+        state.anchor = None;
+        state.was_intercepting = intercepting;
+        if !intercepting {
+            // 归还控制权时顺手再接一次关联。set_intercepting 里已经做过，这里
+            // 是重复的一道 —— 光标还不回去的后果太重，宁可多做一次。
+            set_cursor_association(true);
+        }
+    }
+
     // 必须最先处理：这两个通知不在注册的事件列表里，却会直接送到回调。
     // 收到它们说明 tap 已被系统关闭，不重新启用的话此后一个事件都不会再来。
     if matches!(
@@ -356,6 +392,12 @@ fn handle_event(
             let dy = event.get_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y) as i32;
 
             if intercepting {
+                // 把光标钉回锚点。丢弃事件只能挡住「事件」，挡不住光标 ——
+                // 光标位置由 WindowServer 独立维护，解除关联那一手若没生效，
+                // 它照样跟着手跑。这里每次都拉回去，不依赖那个开关是否奏效。
+                let anchor = *state.anchor.get_or_insert_with(|| event.location());
+                pin_cursor(anchor);
+
                 (dx != 0 || dy != 0).then_some(CaptureEvent::Input(InputEvent::MouseMove {
                     dx,
                     dy,
