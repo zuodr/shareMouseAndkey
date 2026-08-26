@@ -22,7 +22,7 @@
 use super::keymap::keycode_to_hid;
 use crate::{CaptureEvent, Error, InputCapture, Result};
 use core_foundation::base::TCFType;
-use core_foundation::runloop::{CFRunLoop, CFRunLoopRef};
+use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop, CFRunLoopRef};
 use core_graphics::event::{
     CallbackResult, CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions,
     CGEventTapPlacement, CGEventTapProxy, CGEventType, EventField,
@@ -112,6 +112,39 @@ fn install_cursor_panic_guard() {
             previous(info);
         }));
     });
+}
+
+thread_local! {
+    /// tap 的 mach port，供回调在 tap 被系统禁用后重新启用它。
+    ///
+    /// 只在 tap 线程上使用，因此 thread_local 足够，也不需要加锁。
+    static TAP_PORT: RefCell<Option<core_foundation::mach_port::CFMachPort>> =
+        const { RefCell::new(None) };
+}
+
+/// 把被系统关掉的 tap 重新打开。
+///
+/// macOS 会在回调响应过慢时自行禁用 event tap（`TapDisabledByTimeout`），此后
+/// 一个事件都不再送来 —— 光标恢复自由移动、按键也不再被拦截，而程序毫不知情。
+/// 这是 event tap 的必备处理：收到禁用通知就立刻重新启用。
+fn reenable_tap() {
+    TAP_PORT.with(|cell| {
+        let Ok(borrow) = cell.try_borrow() else {
+            return;
+        };
+        let Some(port) = borrow.as_ref() else {
+            return;
+        };
+        // SAFETY: port 由本线程创建并持有，在 tap 线程结束前始终有效。
+        unsafe {
+            CGEventTapEnable(port.as_concrete_TypeRef(), true);
+        }
+    });
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGEventTapEnable(tap: core_foundation::mach_port::CFMachPortRef, enable: bool);
 }
 
 pub struct MacCapture {
@@ -236,38 +269,57 @@ fn tap_thread(
         CGEventType::FlagsChanged,
     ];
 
-    // `with_enabled` creates the run loop source, attaches it, and enables the tap, then
-    // runs the closure. It also lifts the 'static requirement that plain `new` imposes,
-    // which is what lets the callback borrow `state` off this thread's stack.
-    let outcome = CGEventTap::with_enabled(
-        CGEventTapLocation::HID,
-        CGEventTapPlacement::HeadInsertEventTap,
-        // `Default` lets the callback swallow events; a listen-only tap could never stop
-        // input from also reaching the local machine.
-        CGEventTapOptions::Default,
-        events,
-        |_proxy: CGEventTapProxy, event_type: CGEventType, event: &CGEvent| {
-            handle_event(&state, event_type, event)
-        },
-        || {
-            // Publish the run loop before signalling readiness, so `stop` always has
-            // something valid to interrupt.
-            runloop_slot.store(
-                CFRunLoop::get_current().as_concrete_TypeRef() as *mut std::ffi::c_void,
-                Ordering::Release,
-            );
-            let _ = ready.send(Ok(()));
-            CFRunLoop::run_current();
-        },
-    );
+    // 改用 new_unchecked 而不是 with_enabled：后者虽然省事，却把 tap 关在自己
+    // 内部，拿不到它的 mach port —— 而 tap 一旦被系统禁用，重新启用正需要那个
+    // port。安全性与 with_enabled 相同：tap 与 state 同在本函数的栈上，运行循环
+    // 也在本函数内跑完，回调不可能比它们活得更久。
+    let tap = unsafe {
+        CGEventTap::new_unchecked(
+            CGEventTapLocation::HID,
+            CGEventTapPlacement::HeadInsertEventTap,
+            // `Default` 才能丢弃事件；listen-only 的 tap 拦不住本机输入。
+            CGEventTapOptions::Default,
+            events,
+            |_proxy: CGEventTapProxy, event_type: CGEventType, event: &CGEvent| {
+                handle_event(&state, event_type, event)
+            },
+        )
+    };
 
-    if outcome.is_err() {
-        // Only reachable when the tap could not be created, in which case the closure
-        // above never ran and nobody has been told yet.
+    let Ok(tap) = tap else {
         let _ = ready.send(Err(Error::PermissionDenied(
             "could not create an event tap; grant Accessibility and Input Monitoring".into(),
         )));
+        return;
+    };
+
+    let Ok(source) = tap.mach_port().create_runloop_source(0) else {
+        let _ = ready.send(Err(Error::Api("could not create a run loop source".into())));
+        return;
+    };
+
+    // 存下 port，回调收到禁用通知时靠它把 tap 重新打开。
+    TAP_PORT.with(|cell| {
+        *cell.borrow_mut() = Some(tap.mach_port().clone());
+    });
+
+    let current = CFRunLoop::get_current();
+    // SAFETY: source 刚由本线程创建，且比下面的运行循环活得久。
+    unsafe {
+        current.add_source(&source, kCFRunLoopCommonModes);
     }
+    tap.enable();
+
+    // 先公布运行循环再报就绪，这样 stop 拿到的一定是可用的。
+    runloop_slot.store(
+        current.as_concrete_TypeRef() as *mut std::ffi::c_void,
+        Ordering::Release,
+    );
+    let _ = ready.send(Ok(()));
+
+    CFRunLoop::run_current();
+
+    TAP_PORT.with(|cell| *cell.borrow_mut() = None);
     runloop_slot.store(std::ptr::null_mut(), Ordering::Release);
 }
 
@@ -283,6 +335,17 @@ fn handle_event(
         return CallbackResult::Keep;
     };
     let intercepting = state.intercepting.load(Ordering::Acquire);
+
+    // 必须最先处理：这两个通知不在注册的事件列表里，却会直接送到回调。
+    // 收到它们说明 tap 已被系统关闭，不重新启用的话此后一个事件都不会再来。
+    if matches!(
+        event_type,
+        CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
+    ) {
+        tracing::warn!(?event_type, "event tap 被系统禁用，正在重新启用");
+        reenable_tap();
+        return CallbackResult::Keep;
+    }
 
     let captured = match event_type {
         CGEventType::MouseMoved
