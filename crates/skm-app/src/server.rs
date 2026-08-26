@@ -456,6 +456,34 @@ fn log_local_cursor(engine: &SwitchEngine, x: i32, y: i32) {
     );
 }
 
+/// 记录按键已被捕获。做了限流，避免连续打字把日志面板刷爆。
+///
+/// 只在指针位于对面机器时输出：本机使用期间的每一次按键都记一笔毫无意义，
+/// 反而会把真正有用的信息淹掉。
+fn log_key_capture(usage: u16, pressed: bool, remote: bool) {
+    if !remote || !pressed {
+        return;
+    }
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 1500 {
+        return;
+    }
+    LAST_MS.store(now, Ordering::Relaxed);
+
+    tracing::info!(usage, total = n, "key captured while remote");
+    crate::logbuf::note(&format!(
+        "键盘已捕获并转发（累计 {n} 次）。若对面仍无反应，问题在对面的注入端。"
+    ));
+}
+
 /// Routes one captured input event through the switch engine.
 fn handle_capture(
     event: CaptureEvent,
@@ -507,6 +535,13 @@ fn handle_capture(
             }
         }
         CaptureEvent::Input(other) => {
+            // 按键到底有没有进到这里，是排查「对面键盘没反应」的分水岭：
+            // 有记录 = 捕获正常，问题在转发或对面注入；
+            // 一条都没有 = 事件根本没到本程序，多半被别的低级键盘钩子（输入法、
+            // 安全软件之类）抢先拦下了。缺了这条线索只能靠猜。
+            if let InputEvent::Key { code, pressed, .. } = other {
+                log_key_capture(code.raw(), pressed, engine.is_remote());
+            }
             if engine.is_remote() {
                 send_to_active(engine, clients, other);
             }
