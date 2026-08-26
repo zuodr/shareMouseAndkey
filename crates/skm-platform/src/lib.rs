@@ -331,3 +331,11 @@ pub fn has_key_capture_permission() -> bool {
         true
     }
 }
+
+/// 跳到「输入监控」授权列表（仅 macOS 有此概念）。
+pub fn open_key_capture_settings() {
+    #[cfg(target_os = "macos")]
+    {
+        macos::open_key_capture_settings();
+    }
+}

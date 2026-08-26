@@ -93,6 +93,27 @@ pub fn open_input_permission_settings() {
     }
 }
 
+/// 直接跳到「输入监控」列表。
+///
+/// 与辅助功能是两个不同的面板，必须分别打开 —— 这一项藏得更深，让用户自己
+/// 按路径去找几乎找不到。两个 URL 分别对应 macOS 13 及以后的新版设置和更早
+/// 的旧版，依次尝试。
+pub fn open_key_capture_settings() {
+    for url in [
+        "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ListenEvent",
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",
+    ] {
+        if std::process::Command::new("open")
+            .arg(url)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            break;
+        }
+    }
+}
+
 fn ax_trusted() -> bool {
     unsafe { AXIsProcessTrusted() != 0 }
 }

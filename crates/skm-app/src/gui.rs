@@ -172,6 +172,8 @@ struct SkmGui {
     stop_tx: Option<tokio::sync::watch::Sender<bool>>,
     tray: Option<TrayHandle>,
     tray_bridge: Arc<TrayBridge>,
+    /// 等待用户确认的重置操作。重置不可逆，必须先给出后果说明。
+    pending_reset: Option<crate::reset::Scope>,
     last_dark: Option<bool>,
     last_zoom: f32,
     _instance: crate::instance::InstanceGuard,
@@ -215,6 +217,7 @@ impl SkmGui {
             stop_tx: None,
             tray: create_tray(Arc::clone(&tray_bridge), ctx),
             tray_bridge,
+            pending_reset: None,
             last_dark: None,
             last_zoom: 1.0,
             _instance: instance,
@@ -742,15 +745,45 @@ impl eframe::App for SkmGui {
                                 pal().warn,
                                 pal().warn_dim,
                                 pal().warn_border,
-                                "⚠️ macOS 还没有「辅助功能」权限。在系统设置打开 SKM 开关后，请务必点击「我已打开开关，重启」生效（只关窗口旧进程仍在）。",
+                                "⚠️ 缺少「辅助功能」权限，鼠标无法转发。在系统设置打开 SKM 开关后，请务必点「我已打开开关，重启」生效（只关窗口旧进程仍在）。",
                             );
                             ui.add_space(8.0);
                             ui.horizontal_wrapped(|ui| {
                                 let gap = ui.spacing().item_spacing.x;
                                 let w = ((ui.available_width() - gap) / 2.0).max(0.0);
-                                if outline_button(ui, "打开系统设置授权", true, w, 46.0).clicked() {
+                                if outline_button(ui, "打开辅助功能设置", true, w, 46.0).clicked() {
                                     skm_platform::request_input_permission();
                                     skm_platform::open_input_permission_settings();
+                                }
+                                if outline_button(ui, "我已打开开关，重启", true, w, 46.0).clicked() {
+                                    crate::instance::relaunch_self();
+                                }
+                            });
+                        }
+
+                        // 「输入监控」与「辅助功能」是两个彼此独立的授权：前者管
+                        // 键盘监听，后者管鼠标与注入。只开辅助功能时鼠标一切正常、
+                        // 键盘却一个事件都收不到，光看现象根本想不到是权限问题，
+                        // 所以单独列出来，并直接给出跳转 —— 这一项在设置里藏得很深。
+                        //
+                        // 只有本机作主机时才需要它，客户端只做注入，不该为此报警。
+                        if self.settings.role == Role::Host
+                            && !skm_platform::has_key_capture_permission()
+                        {
+                            ui.add_space(10.0);
+                            alert(
+                                ui,
+                                pal().warn,
+                                pal().warn_dim,
+                                pal().warn_border,
+                                "⚠️ 缺少「输入监控」权限，键盘不会转发到对面（鼠标不受影响）。它与上面的「辅助功能」是两个独立开关，两个都要打开。",
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let gap = ui.spacing().item_spacing.x;
+                                let w = ((ui.available_width() - gap) / 2.0).max(0.0);
+                                if outline_button(ui, "打开输入监控设置", true, w, 46.0).clicked() {
+                                    skm_platform::open_key_capture_settings();
                                 }
                                 if outline_button(ui, "我已打开开关，重启", true, w, 46.0).clicked() {
                                     crate::instance::relaunch_self();
@@ -842,6 +875,34 @@ impl eframe::App for SkmGui {
                                         );
                                     });
                                 });
+
+                                ui.add_space(12.0);
+                                ui.label(
+                                    egui::RichText::new("恢复初始状态")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(pal().text),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "排查到后来两台机器的配对记录常常互相错位，逐项去猜哪里不一致既慢又容易漏。\
+                                         这里可以一步回到刚装好的样子，重新配一次即可。",
+                                    )
+                                    .size(12.5)
+                                    .color(pal().muted),
+                                );
+                                ui.add_space(8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    let gap = ui.spacing().item_spacing.x;
+                                    let w = ((ui.available_width() - gap) / 2.0).max(0.0);
+                                    if outline_button(ui, "清除配对与设置", true, w, 46.0).clicked() {
+                                        self.pending_reset = Some(crate::reset::Scope::KeepIdentity);
+                                    }
+                                    if outline_button(ui, "完全重置（含证书）", true, w, 46.0).clicked() {
+                                        self.pending_reset = Some(crate::reset::Scope::Everything);
+                                    }
+                                });
                             });
                         });
 
@@ -850,6 +911,7 @@ impl eframe::App for SkmGui {
             });
 
         self.show_pair_dialog(ctx);
+        self.show_reset_dialog(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -858,6 +920,85 @@ impl eframe::App for SkmGui {
 }
 
 impl SkmGui {
+    /// 重置前的确认框。
+    ///
+    /// 两档的后果差别很大 —— 「完全重置」会换掉本机证书，对面记录里的旧指纹随之
+    /// 失效，必须让用户在动手前就看清楚，而不是事后才发现对面连不上了。
+    fn show_reset_dialog(&mut self, ctx: &egui::Context) {
+        let Some(scope) = self.pending_reset else {
+            return;
+        };
+        let mut decision: Option<bool> = None;
+
+        egui::Modal::new(egui::Id::new("reset-modal")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.vertical_centered(|ui| {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("恢复初始状态")
+                        .size(18.0)
+                        .strong()
+                        .color(pal().text),
+                );
+            });
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new(crate::reset::confirm_text(scope))
+                    .size(13.5)
+                    .color(pal().muted),
+            );
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                let gap = ui.spacing().item_spacing.x;
+                let w = ((ui.available_width() - gap) / 2.0).max(0.0);
+                if outline_button(ui, "取消", true, w, 44.0).clicked() {
+                    decision = Some(false);
+                }
+                if confirm_button(ui, "确认重置", w).clicked() {
+                    decision = Some(true);
+                }
+            });
+        });
+
+        match decision {
+            Some(true) => {
+                self.pending_reset = None;
+                self.apply_reset(scope);
+            }
+            Some(false) => self.pending_reset = None,
+            None => {}
+        }
+    }
+
+    fn apply_reset(&mut self, scope: crate::reset::Scope) {
+        // 正在共享时先停下：会话持有配对记录的副本，留着它跑会把刚清掉的东西
+        // 又写回去。
+        if self.running {
+            self.pause();
+        }
+
+        let outcome = crate::reset::run(scope);
+        if outcome.removed.is_empty() {
+            crate::logbuf::note("本来就是初始状态，没有需要清除的内容。");
+        } else {
+            crate::logbuf::note(&format!("已清除：{}", outcome.removed.join("、")));
+        }
+        for failure in &outcome.failed {
+            crate::logbuf::note(&format!("清除失败 —— {failure}"));
+        }
+
+        // 内存里的设置也要跟着回到默认，否则下次退出又会把旧值写回文件。
+        self.settings = crate::settings::Settings::default();
+        self.settings.allow_pair = true;
+        self.error = None;
+
+        if outcome.is_clean() {
+            crate::logbuf::note(
+                "已回到初始状态。两端都勾选「允许新设备配对」，重新连接一次即可。",
+            );
+        }
+    }
+
     fn show_pair_dialog(&mut self, ctx: &egui::Context) {
         let Some(ask) = self.pending_pair.as_ref() else {
             return;

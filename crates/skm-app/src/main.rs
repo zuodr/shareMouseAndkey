@@ -11,6 +11,7 @@ mod instance;
 mod live;
 mod logbuf;
 mod pairing;
+mod reset;
 mod server;
 mod session;
 mod settings;
