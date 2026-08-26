@@ -204,6 +204,14 @@ fn unpair(name: &str) -> anyhow::Result<()> {
 }
 
 fn init_logging(verbosity: u8) {
+    let level = match verbosity {
+        0 => crate::live::LogLevel::Normal,
+        _ => crate::live::LogLevel::Verbose,
+    };
+    // 命令行的 -v 也要让「详细档专属」的面板提示生效，否则它们只在图形界面
+    // 里改过档之后才会出现。
+    crate::live::record_log_level(level);
+
     let directive = match verbosity {
         0 => crate::live::LogLevel::Normal.filter(),
         1 => crate::live::LogLevel::Verbose.filter(),

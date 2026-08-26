@@ -478,8 +478,11 @@ fn log_key_capture(usage: u16, pressed: bool, remote: bool) {
     }
     LAST_MS.store(now, Ordering::Relaxed);
 
-    tracing::info!(usage, total = n, "key captured while remote");
-    crate::logbuf::note(&format!(
+    tracing::debug!(usage, total = n, "key captured while remote");
+    // 只在详细档露面：正常使用时每隔一秒半冒一行没有意义，反而把真正要紧的
+    // 信息挤出可视区；而排查「对面键盘没反应」时，它又是判断事件有没有进到
+    // 本程序的唯一依据。
+    crate::logbuf::note_verbose(&format!(
         "键盘已捕获并转发（累计 {n} 次）。若对面仍无反应，问题在对面的注入端。"
     ));
 }

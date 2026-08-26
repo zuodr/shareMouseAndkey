@@ -114,6 +114,16 @@ pub fn reload_filter(directive: &str) {
 }
 
 /// Print to stderr and the GUI log. Use for short user-facing status lines.
+/// 仅在「详细」档写入日志面板。
+///
+/// 用于排查时才有价值、平时只会刷屏的信息。注意 `note` 不经过 tracing 的
+/// filter，所以这里必须自己判断级别。
+pub fn note_verbose(line: &str) {
+    if crate::live::is_verbose() {
+        note(line);
+    }
+}
+
 pub fn note(line: &str) {
     eprintln!("{line}");
     append(&format!("{line}\n"));
