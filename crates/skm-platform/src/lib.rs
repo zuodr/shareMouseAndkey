@@ -316,3 +316,18 @@ pub fn relaunch_with_full_privilege() -> bool {
         false
     }
 }
+
+/// 本机作主机时，捕获键盘所需的权限是否齐备。
+///
+/// 仅 macOS 有这一层：那里「辅助功能」与「输入监控」是两个独立授权，只开前者
+/// 会让鼠标可用而键盘完全收不到。其他平台没有对应概念，一律返回 `true`。
+pub fn has_key_capture_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::has_key_capture_permission()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}

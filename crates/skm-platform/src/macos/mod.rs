@@ -31,6 +31,17 @@ extern "C" {
     fn AXIsProcessTrustedWithOptions(options: core_foundation::dictionary::CFDictionaryRef) -> u8;
 }
 
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    /// 查询本进程对 HID 事件的访问权限（macOS 10.15 起）。
+    fn IOHIDCheckAccess(request: u32) -> u32;
+}
+
+/// `kIOHIDRequestTypeListenEvent` —— 监听事件，对应「输入监控」那一项。
+const HID_REQUEST_LISTEN: u32 = 1;
+/// `kIOHIDAccessTypeGranted`
+const HID_ACCESS_GRANTED: u32 = 0;
+
 /// Whether the OS will let this process inject input (Mac as client).
 ///
 /// Only Accessibility is required for that. Input Monitoring is for capturing keys
@@ -38,6 +49,23 @@ extern "C" {
 /// had already switched Accessibility on.
 pub fn has_input_permission() -> bool {
     ax_trusted()
+}
+
+/// 捕获键盘另需「输入监控」权限，仅本机作主机时才用得到。
+///
+/// 它与「辅助功能」是两个彼此独立的授权，这是 macOS 上最容易踩的坑之一：
+/// 辅助功能管的是控制鼠标与注入事件，而**监听键盘**归输入监控管。只开了前者时，
+/// event tap 照样能建起来、鼠标增量照样收得到，键盘事件却一个都不会送进来 ——
+/// 现象就是鼠标能穿梭过去、键盘完全没反应，且本机快捷键仍在本机生效。
+///
+/// 偏偏 `AXIsProcessTrusted()` 只反映辅助功能，光看它会显示「权限正常」，
+/// 把真正缺失的那一项藏起来，用户完全无从判断。
+///
+/// 作客户端时只做注入，不需要这一项，所以单独提供而不并进
+/// [`has_input_permission`]，免得客户端场景下反复误报。
+pub fn has_key_capture_permission() -> bool {
+    // SAFETY: 单个整型入参，无前置条件。
+    unsafe { IOHIDCheckAccess(HID_REQUEST_LISTEN) == HID_ACCESS_GRANTED }
 }
 
 /// Show the system Accessibility prompt once, if needed.

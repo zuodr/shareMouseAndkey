@@ -158,6 +158,18 @@ pub async fn run_with_stop(
         listen = args.listen,
     ));
     crate::logbuf::note("对面连上后窗口会提示。把鼠标推到屏幕边缘并顶住约半秒即可穿梭。");
+
+    // 作主机要捕获键盘，而 macOS 上这是独立于「辅助功能」的另一项授权。缺它时
+    // 鼠标一切正常、键盘却一个事件都收不到，且本机快捷键照旧在本机生效 ——
+    // 光看现象很难想到是权限问题，所以在这里明确点名。
+    if !skm_platform::has_key_capture_permission() {
+        tracing::warn!("input monitoring permission is missing; keyboard will not be captured");
+        crate::logbuf::note("⚠️ 缺少「输入监控」权限，键盘不会被转发（鼠标不受影响）。");
+        crate::logbuf::note(
+            "请到 系统设置 → 隐私与安全性 → 输入监控 打开 SKM 的开关，再完全退出并重新打开本程序。",
+        );
+        crate::logbuf::note("注意：「输入监控」与「辅助功能」是两个独立开关，两个都要开。");
+    }
     #[cfg(target_os = "macos")]
     {
         touch_local_network();
