@@ -82,6 +82,14 @@ pub async fn run_with_stop(
 
     let mut layout = ScreenLayout::new();
     for (edge, target) in args.links() {
+        // 「对面」填成本机名字时，布局会把屏幕链回自己，指针推出去再原地回来 ——
+        // 看着就是推不动。这种情况直接拦下，而不是让用户对着不动的光标猜。
+        if ScreenId::new(&target) == local {
+            anyhow::bail!(
+                "the opposite screen is named '{target}', which is this machine's own name.\n\
+                 Give the two machines different names (for example mac-a and mac-b)."
+            );
+        }
         layout.link(local.clone(), edge, ScreenId::new(target));
     }
     if layout.is_empty() {
@@ -90,6 +98,14 @@ pub async fn run_with_stop(
              Pass at least one of --right, --left, --top or --bottom naming a client."
         );
     }
+
+    // Names the edges actually point at, kept for a loud warning when a client
+    // introduces itself under a different name.
+    let linked_targets: Vec<ScreenId> = args
+        .links()
+        .into_iter()
+        .map(|(_, target)| ScreenId::new(target))
+        .collect();
 
     let mut engine = SwitchEngine::new(local.clone(), geometry)
         .with_layout(layout)
@@ -169,6 +185,25 @@ pub async fn run_with_stop(
             "请到 系统设置 → 隐私与安全性 → 输入监控 打开 SKM 的开关，再完全退出并重新打开本程序。",
         );
         crate::logbuf::note("注意：「输入监控」与「辅助功能」是两个独立开关，两个都要开。");
+    } else {
+        // 正向确认：排查「键盘没反应」时，先要知道权限这一关到底过没过。
+        crate::logbuf::note("「输入监控」已授权：键盘可以被捕获。");
+    }
+
+    // 权限之外还有一道系统级屏蔽：安全输入状态下 keyDown/keyUp 会被系统扣下，
+    // 只留 flagsChanged。此时权限开关怎么点都没用，必须让用户先退出这个状态。
+    if skm_platform::is_secure_input_enabled() {
+        tracing::warn!("secure event input is enabled; character keys will not reach any tap");
+        crate::logbuf::note(
+            "⚠️ 系统正处于「安全输入」状态：字符键会被系统扣下，只有修饰键能通过。",
+        );
+        crate::logbuf::note(
+            "常见来源：锁屏 / 登录窗口 / 密码对话框，或开启了「安全键盘输入」的终端。\
+             请先解锁屏幕、关闭密码框，或注销后重新登录，再点「开始共享」。",
+        );
+        crate::logbuf::note(
+            "自查：ioreg -l -w 0 | grep kCGSSessionSecureInputPID —— 有输出就说明仍被占用。",
+        );
     }
     #[cfg(target_os = "macos")]
     {
@@ -226,6 +261,21 @@ pub async fn run_with_stop(
                     "已连接 {}（{}x{}）。现在可以把鼠标推出屏幕边缘。",
                     reg.screen, reg.geometry.width, reg.geometry.height
                 ));
+                // 连上只是打通了链路；指针能不能穿过去取决于「边缘指向的名字」与
+                // 对面自称是否一致。名字对不上时连得上却推不过去，最容易被当成
+                // 「鼠标坏了」，所以这里把原因直接写进日志。
+                if !linked_targets.contains(&reg.screen) {
+                    crate::logbuf::note(&format!(
+                        "⚠️ 对面自称「{}」，但屏幕边缘指向的是「{}」。鼠标推过去不会切换 —— \
+                         请把两台机器的「本机/对面设备标识名」改成互相对应（例如 mac-a / mac-b）。",
+                        reg.screen,
+                        linked_targets
+                            .iter()
+                            .map(|s| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" / ")
+                    ));
+                }
                 engine.register_screen(reg.screen.clone(), reg.geometry);
                 clients.insert(reg.screen, reg.handle);
             }
@@ -458,10 +508,17 @@ fn log_local_cursor(engine: &SwitchEngine, x: i32, y: i32) {
 
 /// 记录按键已被捕获。做了限流，避免连续打字把日志面板刷爆。
 ///
-/// 只在指针位于对面机器时输出：本机使用期间的每一次按键都记一笔毫无意义，
-/// 反而会把真正有用的信息淹掉。
+/// 记录按键已被捕获。做了限流，避免连续打字把日志面板刷爆。
+///
+/// `remote` 是这次按键发生时指针是否在对面。它和「有没有捕获到」是两件事：
+/// 捕获到了但 `remote=false` 说明指针不在对面，按键当然不会转发；一条都
+/// 捕获不到才说明事件根本没进本程序（权限或别的钩子拦截）。
+///
+/// 只在「详细」档露面：正常使用时每隔一秒半冒一行毫无意义，反而把真正要紧的
+/// 信息挤出可视区；而排查「对面键盘没反应」时，它是判断事件有没有进到本程序的
+/// 唯一依据。
 fn log_key_capture(usage: u16, pressed: bool, remote: bool) {
-    if !remote || !pressed {
+    if !pressed {
         return;
     }
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
@@ -478,13 +535,17 @@ fn log_key_capture(usage: u16, pressed: bool, remote: bool) {
     }
     LAST_MS.store(now, Ordering::Relaxed);
 
-    tracing::debug!(usage, total = n, "key captured while remote");
-    // 只在详细档露面：正常使用时每隔一秒半冒一行没有意义，反而把真正要紧的
-    // 信息挤出可视区；而排查「对面键盘没反应」时，它又是判断事件有没有进到
-    // 本程序的唯一依据。
-    crate::logbuf::note_verbose(&format!(
-        "键盘已捕获并转发（累计 {n} 次）。若对面仍无反应，问题在对面的注入端。"
-    ));
+    tracing::debug!(usage, total = n, remote, "key captured");
+    if remote {
+        crate::logbuf::note_verbose(&format!(
+            "键盘已捕获并转发（累计 {n} 次）。若对面仍无反应，问题在对面的注入端。"
+        ));
+    } else {
+        crate::logbuf::note_verbose(&format!(
+            "键盘已捕获（累计 {n} 次），但指针不在对面，因此没有转发。\
+             若你正把鼠标推到对面后打字，说明穿梭状态没建立，先看日志里的「已连接」和指针位置。"
+        ));
+    }
 }
 
 /// Routes one captured input event through the switch engine.
@@ -715,6 +776,24 @@ async fn handshake(
     let Message::Hello(hello) = reader.read_message().await? else {
         anyhow::bail!("client did not open with a Hello");
     };
+
+    // 屏幕名就是通道地址：主机按对面名字查找客户端。对面若自称与本机同名，
+    // 输入就会被发给一个「本机自己」的屏幕，推过去什么也不会发生。两台 Mac 刚
+    // 装好时默认名都是 `mac`，这一步几乎是必然踩到的坑。证书核对用的名字与此
+    // 无关 —— 证书是首次运行时签的，改名不会让它失效。
+    if hello.screen_id == server_screen {
+        writer
+            .write_message(&Message::Refuse(Refusal::DuplicateScreen(
+                hello.screen_id.clone(),
+            )))
+            .await?;
+        anyhow::bail!(
+            "client at {addr} calls itself '{}', which is this machine's own screen name. \
+             Give the two machines different names (for example mac-a and mac-b) in \
+             'Advanced network and device naming' on both.",
+            hello.screen_id
+        );
+    }
 
     // Now that the client has named itself, confirm that name really belongs to the
     // certificate it presented - otherwise any paired machine could claim to be another.

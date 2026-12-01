@@ -468,6 +468,20 @@ impl eframe::App for SkmGui {
                         section_header(ui, "运行角色", "选择这台电脑在键鼠共享网络中扮演的角色");
                         ui.add_space(6.0);
                         role_picker(ui, &mut self.settings, self.running);
+
+                        // 两台 Mac 刚装好时默认名都是 `mac`，谁都没改过就撞在一起。
+                        // 名字是屏幕的通行证：主机按对面名字找屏幕、按名字核对证书，
+                        // 同名时对面会被当成自己，结果要么连不上，要么连上了推不过去。
+                        if self.settings.name.trim() == self.settings.other_name.trim() {
+                            ui.add_space(10.0);
+                            alert(
+                                ui,
+                                pal().warn,
+                                pal().warn_dim,
+                                pal().warn_border,
+                                "⚠️ 本机与对面的设备标识名相同。两台电脑必须用不同的名字，否则会连不上或鼠标推不过去。请到下方「⚙️ 高级网络与设备命名」把「对面设备标识名」改掉（例如 mac-a / mac-b）。",
+                            );
+                        }
                         ui.add_space(14.0);
 
                         // Card 2: Topology / Connection
@@ -789,6 +803,20 @@ impl eframe::App for SkmGui {
                                     crate::instance::relaunch_self();
                                 }
                             });
+                        }
+
+                        // 安全输入是权限之外的另一道闸：字符键会被系统扣下、
+                        // 只有修饰键放行。不点名的话，用户会在权限开关上反复空转。
+                        if self.settings.role == Role::Host && skm_platform::is_secure_input_enabled()
+                        {
+                            ui.add_space(10.0);
+                            alert(
+                                ui,
+                                pal().warn,
+                                pal().warn_dim,
+                                pal().warn_border,
+                                "⚠️ 系统处于「安全输入」状态（锁屏 / 登录窗 / 密码框 / 终端的安全键盘输入）。字符键会被系统拦下，键盘无法转发；修饰键仍有效。请先解锁屏幕或关闭密码框，注销重登最稳妥，然后再点「开始共享」。",
+                            );
                         }
 
                         ui.add_space(16.0);

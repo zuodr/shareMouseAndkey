@@ -301,6 +301,32 @@ async fn connect_and_serve(
     result
 }
 
+/// 记录按键已从主机送达本机，限流避免刷屏。
+///
+/// 只在「详细」档出现。它是判断链路断点最直接的一条：主机日志有「已捕获并转发」、
+/// 本机日志也有「已收到」，却仍然打不出字，问题就在目标窗口或输入法，而不在传输。
+fn log_key_received(usage: u16, pressed: bool) {
+    if !pressed {
+        return;
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if now.saturating_sub(LAST_MS.load(Ordering::Relaxed)) < 1500 {
+        return;
+    }
+    LAST_MS.store(now, Ordering::Relaxed);
+
+    tracing::debug!(usage, total = n, "key received from host");
+    crate::logbuf::note_verbose(&format!("已收到主机转发的按键（累计 {n} 次）。"));
+}
+
 async fn apply(
     msg: Message,
     injector: &mut Box<dyn InputInjector>,
@@ -309,10 +335,16 @@ async fn apply(
 ) -> anyhow::Result<()> {
     match msg {
         Message::Input(event) => {
+            // 「主机说已转发」和「本机确实收到」是两件事。把按键到达这一侧也记下来，
+            // 排查时才分得清是链路没送到，还是送到了却被目标窗口/输入法吃掉。
+            if let skm_core::event::InputEvent::Key { code, pressed, .. } = &event {
+                log_key_received(code.raw(), *pressed);
+            }
             if let Err(e) = injector.inject(event) {
                 // A blocked injection (an elevated window has focus) must not kill the
                 // session - the next event may well succeed.
                 tracing::debug!(error = %e, "injection was rejected");
+                crate::logbuf::note_verbose(&format!("注入失败：{e}"));
             }
         }
         Message::Enter { x, y, .. } => {

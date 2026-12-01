@@ -332,6 +332,22 @@ pub fn has_key_capture_permission() -> bool {
     }
 }
 
+/// 系统是否处于安全输入状态（锁屏、登录窗、密码框）。
+///
+/// 仅 macOS 有：此时 keyDown/keyUp 被系统屏蔽，只剩 flagsChanged，表现为
+/// 「修饰键有反应、字符键全无」——与缺少输入监控几乎一样，但改权限无效。
+/// 其他平台返回 `false`。
+pub fn is_secure_input_enabled() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_secure_input_enabled()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// 跳到「输入监控」授权列表（仅 macOS 有此概念）。
 pub fn open_key_capture_settings() {
     #[cfg(target_os = "macos")]

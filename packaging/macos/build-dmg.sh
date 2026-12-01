@@ -12,8 +12,15 @@
 set -euo pipefail
 
 # 自动化调用时传 --quiet，跳过完成弹窗与打开 Finder。
+# 传 --universal 生成 x86_64 + arm64 通用包：一台机器上打出来，两种 Mac 都能原生运行。
 QUIET=0
-[[ "${1:-}" == "--quiet" ]] && QUIET=1
+UNIVERSAL=0
+for arg in "$@"; do
+    case "$arg" in
+        --quiet) QUIET=1 ;;
+        --universal) UNIVERSAL=1 ;;
+    esac
+done
 
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
@@ -33,7 +40,9 @@ BUNDLE_ID="com.skm.sharedkeyboardmouse"
 # 带上构建时刻：同一版本会反复构建，不加时间戳的话后一次会静默覆盖前一次，
 # 出问题时想退回上一个包都找不到。
 STAMP=$(date +%Y%m%d-%H%M%S)
-TAG="${VERSION}-macos-${STAMP}"
+ARCH_TAG=""
+[[ $UNIVERSAL -eq 1 ]] && ARCH_TAG="-universal"
+TAG="${VERSION}-macos-${STAMP}${ARCH_TAG}"
 BUNDLE="$ROOT/dist/${APP_NAME}-${TAG}/${APP_NAME}.app"
 DMG="$ROOT/dist/${APP_NAME}-${TAG}.dmg"
 
@@ -41,6 +50,23 @@ echo "==> 构建发布版 (v${VERSION})"
 cargo build --release -p skm-app
 
 BIN="$ROOT/target/release/skm-app"
+
+if [[ $UNIVERSAL -eq 1 ]]; then
+    # Apple Silicon 的机器上跑 x86_64 二进制要靠 Rosetta，输入类权限（输入监控）
+    # 在翻译层下更容易出问题。通用包让两种 Mac 都原生运行，省掉这层不确定性。
+    echo "==> 构建 arm64 并合并为通用二进制"
+    rustup target add aarch64-apple-darwin >/dev/null 2>&1 \
+        || { echo "错误：无法安装 aarch64-apple-darwin 目标。" >&2; exit 1; }
+    cargo build --release -p skm-app --target aarch64-apple-darwin
+    ARM_BIN="$ROOT/target/aarch64-apple-darwin/release/skm-app"
+    [[ -f "$ARM_BIN" ]] || { echo "错误：找不到 $ARM_BIN" >&2; exit 1; }
+    # 写到独立路径，避免覆盖 cargo 的原生产物、打乱它的增量构建记录。
+    UNIVERSAL_BIN="$ROOT/target/release/skm-app-universal"
+    lipo -create "$BIN" "$ARM_BIN" -output "$UNIVERSAL_BIN"
+    BIN="$UNIVERSAL_BIN"
+    echo "    架构：$(lipo -archs "$BIN")"
+fi
+
 [[ -f "$BIN" ]] || { echo "错误：找不到 $BIN" >&2; exit 1; }
 
 # ---- 组装 .app ----
@@ -109,10 +135,20 @@ PLIST
 #
 # macOS 的权限系统（TCC）用代码签名来认应用。裸二进制没有稳定标识，每次重新
 # 编译都被当成新程序，之前授予的「辅助功能」「输入监控」随之失效。ad-hoc 签名
-# 不需要开发者证书，但会写入由 bundle id 决定的稳定标识，重装也不掉权限。
-echo "==> ad-hoc 签名"
-codesign --force --deep --sign - "$BUNDLE" 2>/dev/null \
+# 不需要开发者证书，但必须显式写入指定要求（designated requirement）。
+#
+# 只写 --sign - 时，指定要求会落成二进制的 cdhash，重编译即变；旧版打出 8/25
+# 那个 dmg 就是这么签的，结果对方重装一次就要重新授权。这里与 make-macos-app.sh
+# 保持一致，把指定要求固定为 bundle id。
+echo "==> ad-hoc 签名（稳定指定要求）"
+REQ="=designated => identifier \"$BUNDLE_ID\""
+codesign --force --deep --sign - --identifier "$BUNDLE_ID" -r "$REQ" "$BUNDLE" 2>/dev/null \
     || echo "警告：签名失败，重新编译后可能需要重新授权。" >&2
+if codesign --verify --deep --strict "$BUNDLE" 2>/dev/null; then
+    echo "    指定要求：$(codesign -d -r- "$BUNDLE" 2>&1 | sed -n 's/.*designated => //p')"
+else
+    echo "警告：签名校验未通过。" >&2
+fi
 
 xattr -cr "$BUNDLE" 2>/dev/null || true
 

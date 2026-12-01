@@ -37,6 +37,17 @@ extern "C" {
     fn IOHIDCheckAccess(request: u32) -> u32;
 }
 
+#[link(name = "Carbon", kind = "framework")]
+extern "C" {
+    /// 系统是否处于「安全输入」状态（密码框、锁屏、登录窗等）。
+    ///
+    /// 这一层会**屏蔽 keyDown/keyUp，只放行 flagsChanged**。于是 event tap 照样能建、
+    /// 修饰键（Shift 切输入法之类）照样有反应，字符键却一个都收不到 —— 现象与
+    /// 「输入监控没开」几乎一样，但权限开关怎么点都没用。必须在启动时单独点名，
+    /// 否则只会在权限上反复空转。
+    fn IsSecureEventInputEnabled() -> u8;
+}
+
 /// `kIOHIDRequestTypeListenEvent` —— 监听事件，对应「输入监控」那一项。
 const HID_REQUEST_LISTEN: u32 = 1;
 /// `kIOHIDAccessTypeGranted`
@@ -63,6 +74,14 @@ pub fn has_input_permission() -> bool {
 ///
 /// 作客户端时只做注入，不需要这一项，所以单独提供而不并进
 /// [`has_input_permission`]，免得客户端场景下反复误报。
+/// 系统是否处于安全输入状态（锁屏、登录窗、密码对话框等）。
+///
+/// 作主机时若为 `true`，键盘字符键不会被任何 event tap 收到，修饰键却仍然有效。
+pub fn is_secure_input_enabled() -> bool {
+    // SAFETY: 无参数、无前置条件。
+    unsafe { IsSecureEventInputEnabled() != 0 }
+}
+
 pub fn has_key_capture_permission() -> bool {
     // SAFETY: 单个整型入参，无前置条件。
     unsafe { IOHIDCheckAccess(HID_REQUEST_LISTEN) == HID_ACCESS_GRANTED }

@@ -187,6 +187,24 @@ impl Settings {
         // Host↔Client must not rename Windows to "mac" or Mac to "win", or the
         // pairing store (keyed by those names) will no longer match.
         self.normalize_stock_identity();
+        self.ensure_distinct_identity();
+    }
+
+    /// 两台机器同名时，把「对面」改掉。
+    ///
+    /// 屏幕名就是通行证上的名字：主机按对面名字找屏幕、按名字核对证书，两端同名
+    /// 时对面会被当成自己。两台都是 Mac 时默认名同为 `mac`，刚装好谁都没改过，
+    /// 正好撞上 —— 表现是连也连不上，或者连上了鼠标怎么推都过不去。改名本身是
+    /// 安全的：证书在首次运行时就按当时的名字签好，以后改名不会再动。
+    fn ensure_distinct_identity(&mut self) {
+        if self.name != self.other_name {
+            return;
+        }
+        self.other_name = if self.name == "mac" {
+            "mac-b".into()
+        } else {
+            format!("{}-peer", self.name)
+        };
     }
 
     fn is_stock_names(&self) -> bool {
@@ -245,5 +263,30 @@ mod tests {
         s.apply_role_defaults(Role::Client);
         assert_eq!(s.name, "desk");
         assert_eq!(s.other_name, "laptop");
+    }
+
+    #[test]
+    fn two_mac_defaults_are_split_apart() {
+        let mut s = Settings {
+            role: Role::Host,
+            name: "mac".into(),
+            other_name: "mac".into(),
+            ..Settings::default()
+        };
+        s.apply_role_defaults(Role::Host);
+        assert_eq!(s.name, "mac");
+        assert_ne!(s.other_name, s.name);
+    }
+
+    #[test]
+    fn distinct_names_are_not_renamed() {
+        let mut s = Settings {
+            role: Role::Client,
+            name: "mac".into(),
+            other_name: "win".into(),
+            ..Settings::default()
+        };
+        s.apply_role_defaults(Role::Client);
+        assert_eq!(s.other_name, "win");
     }
 }
