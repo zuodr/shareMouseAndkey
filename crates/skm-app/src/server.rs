@@ -8,7 +8,7 @@ use crate::ServerArgs;
 use anyhow::Context;
 use skm_core::event::InputEvent;
 use skm_core::fsm::{SwitchEngine, Transition};
-use skm_core::keycode::ModifierMapping;
+use skm_core::keycode::{ModifierMapping, Modifiers};
 use skm_core::proto::{Platform, Refusal, Welcome, PROTOCOL_VERSION};
 use skm_core::screen::{ScreenGeometry, ScreenId, ScreenLayout};
 use skm_core::Message;
@@ -517,7 +517,7 @@ fn log_local_cursor(engine: &SwitchEngine, x: i32, y: i32) {
 /// 只在「详细」档露面：正常使用时每隔一秒半冒一行毫无意义，反而把真正要紧的
 /// 信息挤出可视区；而排查「对面键盘没反应」时，它是判断事件有没有进到本程序的
 /// 唯一依据。
-fn log_key_capture(usage: u16, pressed: bool, remote: bool) {
+fn log_key_capture(usage: u16, pressed: bool, remote: bool, mods: Modifiers) {
     if !pressed {
         return;
     }
@@ -535,15 +535,17 @@ fn log_key_capture(usage: u16, pressed: bool, remote: bool) {
     }
     LAST_MS.store(now, Ordering::Relaxed);
 
-    tracing::debug!(usage, total = n, remote, "key captured");
+    tracing::debug!(usage, total = n, remote, mods = mods.bits(), "key captured");
     if remote {
         crate::logbuf::note_verbose(&format!(
-            "键盘已捕获并转发（累计 {n} 次）。若对面仍无反应，问题在对面的注入端。"
+            "键盘已捕获并转发 usage=0x{usage:02X} mods=0x{:04X}（累计 {n} 次）。若对面仍无反应，问题在对面的注入端。",
+            mods.bits()
         ));
     } else {
         crate::logbuf::note_verbose(&format!(
-            "键盘已捕获（累计 {n} 次），但指针不在对面，因此没有转发。\
-             若你正把鼠标推到对面后打字，说明穿梭状态没建立，先看日志里的「已连接」和指针位置。"
+            "键盘已捕获 usage=0x{usage:02X} mods=0x{:04X}（累计 {n} 次），但指针不在对面，因此没有转发。\
+             若你正把鼠标推到对面后打字，说明穿梭状态没建立，先看日志里的「已连接」和指针位置。",
+            mods.bits()
         ));
     }
 }
@@ -603,8 +605,8 @@ fn handle_capture(
             // 有记录 = 捕获正常，问题在转发或对面注入；
             // 一条都没有 = 事件根本没到本程序，多半被别的低级键盘钩子（输入法、
             // 安全软件之类）抢先拦下了。缺了这条线索只能靠猜。
-            if let InputEvent::Key { code, pressed, .. } = other {
-                log_key_capture(code.raw(), pressed, engine.is_remote());
+            if let InputEvent::Key { code, pressed, mods, .. } = other {
+                log_key_capture(code.raw(), pressed, engine.is_remote(), mods);
             }
             if engine.is_remote() {
                 send_to_active(engine, clients, other);

@@ -348,6 +348,21 @@ pub fn is_secure_input_enabled() -> bool {
     }
 }
 
+/// 诊断用：在本机合成一次 Ctrl+方向键（仅 macOS）。
+///
+/// 用来判断「切换空间」失效是注入配方的问题还是转发链路的问题。
+pub fn diag_post_ctrl_arrow(arrow: &str, with_fn: bool, delay_ms: u64) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::diag_post_ctrl_arrow(arrow, with_fn, delay_ms)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (arrow, with_fn, delay_ms);
+        Err(Error::Unsupported("ctrl+arrow diagnostics"))
+    }
+}
+
 /// 跳到「输入监控」授权列表（仅 macOS 有此概念）。
 pub fn open_key_capture_settings() {
     #[cfg(target_os = "macos")]

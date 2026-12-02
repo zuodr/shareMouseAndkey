@@ -305,7 +305,7 @@ async fn connect_and_serve(
 ///
 /// 只在「详细」档出现。它是判断链路断点最直接的一条：主机日志有「已捕获并转发」、
 /// 本机日志也有「已收到」，却仍然打不出字，问题就在目标窗口或输入法，而不在传输。
-fn log_key_received(usage: u16, pressed: bool) {
+fn log_key_received(usage: u16, pressed: bool, mods: skm_core::keycode::Modifiers) {
     if !pressed {
         return;
     }
@@ -323,8 +323,11 @@ fn log_key_received(usage: u16, pressed: bool) {
     }
     LAST_MS.store(now, Ordering::Relaxed);
 
-    tracing::debug!(usage, total = n, "key received from host");
-    crate::logbuf::note_verbose(&format!("已收到主机转发的按键（累计 {n} 次）。"));
+    tracing::debug!(usage = format_args!("{usage:#04x}"), mods = format_args!("{:#06x}", mods.bits()), total = n, "key received from host");
+    crate::logbuf::note_verbose(&format!(
+        "已收到按键 usage=0x{usage:02X} mods=0x{:04X}（累计 {n} 次）。",
+        mods.bits()
+    ));
 }
 
 async fn apply(
@@ -337,8 +340,8 @@ async fn apply(
         Message::Input(event) => {
             // 「主机说已转发」和「本机确实收到」是两件事。把按键到达这一侧也记下来，
             // 排查时才分得清是链路没送到，还是送到了却被目标窗口/输入法吃掉。
-            if let skm_core::event::InputEvent::Key { code, pressed, .. } = &event {
-                log_key_received(code.raw(), *pressed);
+            if let skm_core::event::InputEvent::Key { code, pressed, mods, .. } = &event {
+                log_key_received(code.raw(), *pressed, *mods);
             }
             if let Err(e) = injector.inject(event) {
                 // A blocked injection (an elevated window has focus) must not kill the

@@ -35,3 +35,5 @@ desktop.ini
 *.pdb
 *.dll
 /dist
+# 本地构建产物：由 make-macos-app.sh / build-dmg.sh 生成，不入库
+/SKM.app

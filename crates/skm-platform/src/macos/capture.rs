@@ -34,33 +34,27 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-/// Device-dependent modifier bits, which - unlike the public `CGEventFlags` constants -
-/// distinguish the left and right key of each pair.
-///
-/// Values come from the IOKit `NX_DEVICE*` masks. Without them, releasing one Shift
-/// while the other is held would look like a press, latching the modifier down.
-const DEVICE_MODIFIER_BITS: &[(u16, u64)] = &[
-    (0x3B, 0x0000_0001), // Left Control
-    (0x38, 0x0000_0002), // Left Shift
-    (0x3C, 0x0000_0004), // Right Shift
-    (0x37, 0x0000_0008), // Left Command
-    (0x36, 0x0000_0010), // Right Command
-    (0x3A, 0x0000_0020), // Left Option
-    (0x3D, 0x0000_0040), // Right Option
-    (0x3E, 0x0000_2000), // Right Control
-];
-
 /// Whether the modifier identified by `vk` is down, given the resulting flags.
+///
+/// The event already tells us *which* key changed (`vk`) and *what* the resulting
+/// modifier state is (the public flags). Combining the two distinguishes left from
+/// right without relying on undocumented device-dependent bits.
+///
+/// The earlier implementation used the IOKit `NX_DEVICE*` masks from `flags.bits()`.
+/// Those bits are not documented and are not guaranteed across macOS releases: if a
+/// release changes or drops them, `state.mods` simply never fills in. Ordinary letters
+/// still forward (they carry no modifiers), while every Ctrl/Command chord silently
+/// loses its modifier — which looks exactly like "shortcut keys don't work".
 fn modifier_is_pressed(vk: u16, flags: CGEventFlags) -> bool {
-    let bits = flags.bits();
-    if let Some((_, mask)) = DEVICE_MODIFIER_BITS.iter().find(|(k, _)| *k == vk) {
-        return bits & mask != 0;
+    match vk {
+        0x3B | 0x3E => flags.contains(CGEventFlags::CGEventFlagControl),
+        0x38 | 0x3C => flags.contains(CGEventFlags::CGEventFlagShift),
+        0x3A | 0x3D => flags.contains(CGEventFlags::CGEventFlagAlternate),
+        0x36 | 0x37 => flags.contains(CGEventFlags::CGEventFlagCommand),
+        // Caps Lock has no left/right variant and is reported by the documented flag.
+        0x39 => flags.contains(CGEventFlags::CGEventFlagAlphaShift),
+        _ => false,
     }
-    // Caps Lock has no left/right variant and is reported by the documented flag.
-    if vk == 0x39 {
-        return flags.contains(CGEventFlags::CGEventFlagAlphaShift);
-    }
-    false
 }
 
 /// State the tap callback mutates. The callback is `Fn`, so interior mutability is
@@ -512,37 +506,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_modifier_has_a_distinct_device_bit() {
-        // Overlapping masks would make one modifier's release look like another's press.
-        let mut seen = Vec::new();
-        for (_, mask) in DEVICE_MODIFIER_BITS {
-            assert!(!seen.contains(mask), "duplicate device mask {mask:#x}");
-            seen.push(*mask);
-        }
-        assert_eq!(seen.len(), 8, "all eight modifier keys must be covered");
+    fn modifier_keys_follow_the_public_flags() {
+        use CGEventFlags as F;
+        assert!(modifier_is_pressed(0x3B, F::CGEventFlagControl)); // left Ctrl
+        assert!(modifier_is_pressed(0x3E, F::CGEventFlagControl)); // right Ctrl
+        assert!(!modifier_is_pressed(0x3B, F::CGEventFlagShift));
+        assert!(modifier_is_pressed(0x38, F::CGEventFlagShift)); // left Shift
+        assert!(modifier_is_pressed(0x3C, F::CGEventFlagShift)); // right Shift
+        assert!(modifier_is_pressed(0x37, F::CGEventFlagCommand)); // left Cmd
+        assert!(modifier_is_pressed(0x36, F::CGEventFlagCommand)); // right Cmd
+        assert!(modifier_is_pressed(0x3A, F::CGEventFlagAlternate)); // left Option
+        assert!(modifier_is_pressed(0x3D, F::CGEventFlagAlternate)); // right Option
+        assert!(modifier_is_pressed(0x39, F::CGEventFlagAlphaShift)); // Caps Lock
+        // A non-modifier key must never be treated as one.
+        assert!(!modifier_is_pressed(0x00, F::CGEventFlagControl));
     }
 
     #[test]
-    fn left_and_right_variants_use_different_bits() {
-        let bit = |vk: u16| {
-            DEVICE_MODIFIER_BITS
-                .iter()
-                .find(|(k, _)| *k == vk)
-                .map(|(_, m)| *m)
-                .unwrap()
-        };
-        // Left and right Shift must be separable, or releasing one latches the other.
-        assert_ne!(bit(0x38), bit(0x3C));
-        assert_ne!(bit(0x3B), bit(0x3E));
-        assert_ne!(bit(0x37), bit(0x36));
-        assert_ne!(bit(0x3A), bit(0x3D));
-    }
-
-    #[test]
-    fn every_device_bit_maps_to_a_known_modifier_key() {
+    fn every_modifier_key_is_known_to_the_key_table() {
         use super::super::keymap::keycode_to_hid;
-        for (vk, _) in DEVICE_MODIFIER_BITS {
-            let code = keycode_to_hid(*vk).expect("modifier must be in the key table");
+        for vk in [0x3B, 0x3E, 0x38, 0x3C, 0x37, 0x36, 0x3A, 0x3D] {
+            let code = keycode_to_hid(vk).expect("modifier must be in the key table");
             assert!(
                 code.is_modifier(),
                 "virtual key {vk:#04x} should map to a modifier usage"

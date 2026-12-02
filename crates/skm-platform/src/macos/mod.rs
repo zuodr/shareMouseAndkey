@@ -95,6 +95,50 @@ pub fn request_input_permission() {
     ax_prompt();
 }
 
+/// 诊断用：直接合成一次 Ctrl+方向键。
+///
+/// 存在的意义是把「注入配方对不对」和「网络/转发链路通不通」分开验证 ——
+/// 用同一个已授权的 SKM 二进制在本地发一次，命中就切换空间，没命中就说明
+/// 事件构造本身有问题，与主机无关。
+pub fn diag_post_ctrl_arrow(arrow: &str, with_fn: bool, delay_ms: u64) -> crate::Result<()> {
+    use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
+    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+
+    let vk: u16 = match arrow {
+        "left" => 0x7B,
+        "right" => 0x7C,
+        "down" => 0x7D,
+        "up" => 0x7E,
+        other => return Err(crate::Error::Api(format!("unknown arrow '{other}'"))),
+    };
+    const KEY_CTRL: u16 = 0x3B;
+
+    let mut flags = CGEventFlags::CGEventFlagControl;
+    if with_fn {
+        flags |= CGEventFlags::CGEventFlagSecondaryFn;
+    }
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+
+    let post = |key: u16, down: bool, flags: CGEventFlags| -> crate::Result<()> {
+        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+            .map_err(|_| crate::Error::Api("could not create event source".into()))?;
+        let event = CGEvent::new_keyboard_event(source, key, down)
+            .map_err(|_| crate::Error::Api("could not build key event".into()))?;
+        event.set_flags(flags);
+        event.post(CGEventTapLocation::HID);
+        Ok(())
+    };
+
+    post(KEY_CTRL, true, flags)?;
+    pause();
+    post(vk, true, flags)?;
+    pause();
+    post(vk, false, flags)?;
+    pause();
+    post(KEY_CTRL, false, CGEventFlags::CGEventFlagNull)?;
+    Ok(())
+}
+
 /// Jump to the Accessibility privacy list in System Settings.
 pub fn open_input_permission_settings() {
     for url in [

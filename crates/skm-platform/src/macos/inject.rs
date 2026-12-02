@@ -205,10 +205,29 @@ impl MacInjector {
         let source = Self::source()?;
         let event = CGEvent::new_keyboard_event(source, vk, pressed)
             .map_err(|_| Error::Api("could not build a keyboard event".into()))?;
-        event.set_flags(flags_from_mods(mods));
+
+        let mut flags = flags_from_mods(mods);
+        if needs_secondary_fn(code, mods) {
+            flags |= CGEventFlags::CGEventFlagSecondaryFn;
+        }
+        event.set_flags(flags);
         event.post(CGEventTapLocation::HID);
         Ok(())
     }
+}
+
+/// 合成事件是否需要补上 `SecondaryFn` 标志。
+///
+/// macOS 的「切换空间 / Mission Control」由 Dock 在 HID 层匹配 Ctrl+方向键，
+/// 但它认定的手势带有 `maskSecondaryFn`。只带 Control 的合成事件会被静默忽略 ——
+/// 表现就是普通快捷键（Cmd+C 之类）正常，Ctrl+方向键完全没反应。事件源与投递
+/// 位置我们已经是对的（HIDSystemState + kCGHIDEventTap），只差这一个标志。
+///
+/// 只对按住 Control 时的四个方向键生效：Ctrl+方向键在 macOS 上本来就是系统手势，
+/// 不会和文本编辑里的方向键冲突（那是 Option+方向键）。
+fn needs_secondary_fn(code: KeyCode, mods: Modifiers) -> bool {
+    mods.intersects(Modifiers::ANY_CTRL)
+        && (code == key::LEFT || code == key::RIGHT || code == key::UP || code == key::DOWN)
 }
 
 fn flags_from_mods(mods: Modifiers) -> CGEventFlags {
@@ -306,5 +325,29 @@ impl InputInjector for MacInjector {
         }
         self.held_buttons.clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_plus_arrows_need_secondary_fn() {
+        let ctrl = Modifiers::LEFT_CTRL;
+        for code in [key::LEFT, key::RIGHT, key::UP, key::DOWN] {
+            assert!(needs_secondary_fn(code, ctrl), "{code:?} with ctrl");
+        }
+    }
+
+    #[test]
+    fn plain_arrows_and_other_modifiers_do_not() {
+        for code in [key::LEFT, key::RIGHT, key::UP, key::DOWN] {
+            assert!(!needs_secondary_fn(code, Modifiers::empty()));
+            assert!(!needs_secondary_fn(code, Modifiers::LEFT_ALT));
+            assert!(!needs_secondary_fn(code, Modifiers::LEFT_META));
+            assert!(!needs_secondary_fn(code, Modifiers::LEFT_SHIFT));
+        }
+        assert!(!needs_secondary_fn(key::A, Modifiers::LEFT_CTRL));
     }
 }

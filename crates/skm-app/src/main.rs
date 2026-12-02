@@ -55,6 +55,22 @@ enum Command {
         /// Screen name of the machine to forget.
         name: String,
     },
+    /// 诊断：在本机直接合成一次 Ctrl+方向键（仅 macOS）。
+    ///
+    /// 用来区分「注入配方不对」和「转发链路不通」：本地能切换空间，说明配方正确，
+    /// 问题在主机→客户端的转发；不能，说明事件构造本身有问题。
+    #[command(hide = true)]
+    DiagHotkey {
+        /// 方向：left / right / up / down。
+        #[arg(long, default_value = "left")]
+        arrow: String,
+        /// 合成事件是否带 Fn(SecondaryFn) 标志。
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        with_fn: bool,
+        /// 每个按键事件之间的间隔（毫秒）。
+        #[arg(long, default_value_t = 30)]
+        delay_ms: u64,
+    },
 }
 
 #[derive(Parser)]
@@ -147,7 +163,7 @@ fn main() -> anyhow::Result<()> {
         }
         Some(Command::Peers) => return list_peers(),
         Some(Command::Unpair { name }) => return unpair(&name),
-        Some(Command::Server(_) | Command::Client(_)) => {}
+        Some(Command::Server(_) | Command::Client(_) | Command::DiagHotkey { .. }) => {}
     }
 
     if !skm_platform::has_input_permission() {
@@ -165,6 +181,16 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Some(Command::Server(args)) => runtime.block_on(server::run(args)),
         Some(Command::Client(args)) => runtime.block_on(client::run(args)),
+        Some(Command::DiagHotkey {
+            arrow,
+            with_fn,
+            delay_ms,
+        }) => {
+            skm_platform::diag_post_ctrl_arrow(&arrow, with_fn, delay_ms)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("posted Ctrl+{arrow} with_fn={with_fn} delay={delay_ms}ms");
+            Ok(())
+        }
         None | Some(Command::Peers | Command::Unpair { .. }) => unreachable!(),
     }
 }
